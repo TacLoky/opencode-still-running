@@ -1,0 +1,30 @@
+{
+  "name": "@procscope/protocol",
+  "version": "0.1.0",
+  "description": "Shared process snapshots and coding agent event contracts",
+  "type": "module",
+  "license": "MIT",
+  "files": [
+    "dist/**/*.js",
+    "dist/**/*.d.ts"
+  ],
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    }
+  },
+  "scripts": {
+    "build": "tsc -b"
+  },
+  "engines": {
+    "bun": ">=1.2.0",
+    "node": ">=20"
+  },
+  "keywords": [
+    "procscope",
+    "process-monitor",
+    "coding-agents",
+    "protocol"
+  ]
+}

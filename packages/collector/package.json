@@ -1,0 +1,33 @@
+{
+  "name": "@procscope/collector",
+  "version": "0.1.0",
+  "type": "module",
+  "license": "MIT",
+  "files": [
+    "dist/**/*.js",
+    "dist/**/*.d.ts"
+  ],
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    }
+  },
+  "scripts": {
+    "build": "tsc -b"
+  },
+  "dependencies": {
+    "@procscope/protocol": "workspace:*"
+  },
+  "description": "Windows, Linux and macOS resource collectors for Still Running?",
+  "engines": {
+    "bun": ">=1.2.0",
+    "node": ">=20"
+  },
+  "keywords": [
+    "procscope",
+    "process-monitor",
+    "coding-agents",
+    "collector"
+  ]
+}

@@ -1,0 +1,12 @@
+{
+  "extends": "../../../tsconfig.base.json",
+  "compilerOptions": {
+    "noEmit": true,
+    "types": [],
+    "paths": { "@procscope/protocol": ["../../protocol/src/index.ts"] }
+  },
+  "files": [
+    "../node_modules/opencode-gui-sdk/gui-experimental/opencode.d.ts",
+    "init.ts"
+  ]
+}

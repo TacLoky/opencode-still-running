@@ -1,0 +1,29 @@
+{
+  "name": "still-running-workspace",
+  "private": true,
+  "type": "module",
+  "workspaces": [
+    "packages/*"
+  ],
+  "engines": {
+    "bun": ">=1.2.0",
+    "node": ">=20"
+  },
+  "scripts": {
+    "release:zip": "bun scripts/pack.ts",
+    "bench": "bun scripts/benchmark.ts",
+    "test": "bun test",
+    "typecheck": "tsc -p tsconfig.json --noEmit && tsc -p packages/opencode/gui",
+    "build": "tsc -b --force packages/protocol packages/collector packages/core packages/opencode && bun run --cwd packages/opencode build:gui",
+    "lint": "tsc -p tsconfig.json --noEmit --noUnusedLocals --noUnusedParameters && tsc -p packages/opencode/gui --noUnusedLocals --noUnusedParameters"
+  },
+  "devDependencies": {
+    "@procscope/collector": "workspace:*",
+    "@procscope/core": "workspace:*",
+    "@procscope/protocol": "workspace:*",
+    "@types/bun": "^1.3.0",
+    "fflate": "0.8.2",
+    "typescript": "~5.9.3"
+  },
+  "version": "0.1.0"
+}

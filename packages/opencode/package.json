@@ -1,0 +1,49 @@
+{
+  "name": "opencode-still-running",
+  "version": "0.1.0",
+  "type": "module",
+  "license": "MIT",
+  "files": [
+    "dist/**/*.js",
+    "dist/**/*.d.ts",
+    "dist/gui-experimental/plugin.toml"
+  ],
+  "exports": {
+    ".": "./dist/server.js",
+    "./tui": "./dist/tui.js",
+    "./rpc": "./dist/rpc.js",
+    "./gui-experimental": "./dist/gui-experimental/plugin.toml"
+  },
+  "scripts": {
+    "build": "tsc -b && bun run build:gui",
+    "build:gui": "tsc -p gui && bun gui/build.ts"
+  },
+  "dependencies": {
+    "@procscope/protocol": "workspace:*",
+    "@procscope/core": "workspace:*"
+  },
+  "peerDependencies": {
+    "@opentui/solid": ">=0.9.9",
+    "@opencode/plugin": "^2.4.0",
+    "solid-js": "^1.9.0"
+  },
+  "devDependencies": {
+    "opencode-gui-sdk": "npm:@opencode/plugin@2.6.6",
+    "@opencode/plugin": "2.4.2",
+    "solid-js": "1.9.17",
+    "@opentui/solid": "0.9.9",
+    "@opentui/core": "0.9.9"
+  },
+  "description": "Still Running? server, Desktop and TUI plugin for OpenCode",
+  "engines": {
+    "bun": ">=1.2.0",
+    "node": ">=20"
+  },
+  "keywords": [
+    "still-running",
+    "process-monitor",
+    "coding-agents",
+    "opencode"
+  ],
+  "types": "./dist/server.d.ts"
+}

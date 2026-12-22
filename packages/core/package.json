@@ -1,0 +1,34 @@
+{
+  "name": "@procscope/core",
+  "version": "0.1.0",
+  "type": "module",
+  "license": "MIT",
+  "files": [
+    "dist/**/*.js",
+    "dist/**/*.d.ts"
+  ],
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    }
+  },
+  "scripts": {
+    "build": "tsc -b"
+  },
+  "dependencies": {
+    "@procscope/protocol": "workspace:*",
+    "@procscope/collector": "workspace:*"
+  },
+  "description": "Attribute process trees to agent sessions and track detached workers",
+  "engines": {
+    "bun": ">=1.2.0",
+    "node": ">=20"
+  },
+  "keywords": [
+    "procscope",
+    "process-monitor",
+    "coding-agents",
+    "core"
+  ]
+}
