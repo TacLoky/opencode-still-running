@@ -36,6 +36,10 @@ export function planKill(
   const result: KillTreeResult = { dryRun: req.dryRun, candidates: [], blocked: [], killed: [] };
   const blocked = protectedPids(rows, opts.hostPid, opts.hostRootPids);
   const byPid = new Map(rows.map((r) => [r.pid, r]));
+  if (byPid.size !== rows.length) {
+    result.blocked.push({ pid: req.pid, code: "confirmation-required" });
+    return result;
+  }
   function guard(pid: number): KillGuardrailCode | undefined {
     const p = byPid.get(pid);
     if (pid <= 4 || blocked.has(pid) || (p && sharedInfrastructure(p.name, p.commandLine)))
@@ -45,6 +49,7 @@ export function planKill(
       return "pid-reused";
     const a = owners.get(identity(p));
     if (a?.sessionId && a.sessionId !== req.sessionId) return "wrong-session";
+    if (a?.sessionId && a.harness !== owners.get(identity(byPid.get(req.pid)!))?.harness) return "wrong-session";
     if (
       !a?.sessionId ||
       !["pid-lineage", "inherited-detached", "env-token"].includes(a.method) ||
@@ -67,6 +72,12 @@ export function planKill(
     result.candidates.push(pid);
   }
   visit(req.pid);
+  if (req.dryRun && !result.blocked.length) {
+    result.identities = result.candidates.map(pid => {
+      const { startedAt, parentPid } = byPid.get(pid)!;
+      return { pid, startedAt, parentPid };
+    });
+  }
   return result;
 }
 export class SafeProcessTerminator {
@@ -104,6 +115,7 @@ export class SafeProcessTerminator {
       plan.blocked.push({ pid: req.pid, code: "confirmation-required" });
       return plan;
     }
+    const remaining = new Set(plan.candidates);
     for (const pid of plan.candidates) {
       const target = rows.find((p) => p.pid === pid)!;
       const verify = async () => {
@@ -112,6 +124,25 @@ export class SafeProcessTerminator {
         if (!p) return false;
         if (identity(p) !== identity(target)) {
           plan.blocked.push({ pid, code: "pid-reused" });
+          return false;
+        }
+        // Recheck the remaining tree, not just this leaf. A new sibling
+        // between the planning sample and the first signal vetoes the stop.
+        if (preview) {
+          const fresh = planKill(req, current, owners, confirmed, this.options);
+          if (fresh.blocked.length || fresh.candidates.length !== remaining.size ||
+            fresh.candidates.some(id => !remaining.has(id)) ||
+            current.some(row => remaining.has(row.pid) && preview.get(identity(row)) !== row.parentPid)) {
+            plan.blocked.push(...(fresh.blocked.length ? fresh.blocked :
+              [{ pid, code: "confirmation-required" as const }]));
+            return false;
+          }
+        }
+        if (
+          p.parentPid !== target.parentPid ||
+          !owners.has(identity(p))
+        ) {
+          plan.blocked.push({ pid, code: "confirmation-required" });
           return false;
         }
         if (
@@ -137,13 +168,15 @@ export class SafeProcessTerminator {
       };
       if (!(await verify())) {
         if (plan.blocked.length) break;
-        continue;
+        plan.blocked.push({ pid, code: "not-found" });
+        break;
       }
       if (!req.force) {
         await this.signal(pid, false).catch(() => {});
         if (await gone(this.options.graceMs ?? 1000)) {
           if (plan.blocked.length) break;
           plan.killed.push(pid);
+          remaining.delete(pid);
           continue;
         }
       }
@@ -152,6 +185,7 @@ export class SafeProcessTerminator {
       if (!(await gone(1000))) plan.blocked.push({ pid, code: "permission-denied" });
       if (plan.blocked.length) break;
       plan.killed.push(pid);
+      remaining.delete(pid);
     }
     return plan;
   }

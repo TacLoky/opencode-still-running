@@ -15,6 +15,8 @@ export interface IoMetrics {
   writeBytesPerSec: number;
 }
 export interface ProcessSample {
+  cpuAvailable?: boolean;
+  rssAvailable?: boolean;
   pid: number;
   parentPid: number | null;
   startedAt: number;
@@ -28,6 +30,17 @@ export interface ProcessSample {
   gpu: GpuProcessMetric[] | null;
   ports: ListeningPort[] | null;
 }
+export type ChartQuery = { minutes: 1 | 5 | 15; tree?: { pid: number; startedAt: number } };
+export interface ChartPoint {
+  timestamp: number;
+  cpu: number | null;
+  rss: number | null;
+  gpu: number | null;
+  vram: number | null;
+  read: number | null;
+  write: number | null;
+}
+export type ChartResponse = { until: number; points: ChartPoint[] };
 export interface AggregatedMetrics {
   processCount: number;
   cpuPercent: number;

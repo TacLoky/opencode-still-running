@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { aggregateMetrics, type SnapshotFilter, type AttributedProcessNode } from "@procscope/protocol";
+import { aggregateMetrics, matchesPlan, type SnapshotFilter, type AttributedProcessNode } from "@procscope/protocol";
 import {
   createPlatformCollector,
   identity,
@@ -11,12 +11,14 @@ import {
 } from "@procscope/collector";
 import type {
   AttributionInfo,
+  ChartQuery,
   HarnessEvent,
   SyncTabsRequest,
   SyncTabsResponse,
   LogQuery,
   KillTreeRequest,
   KillTreeResult,
+  ProcessIdentity,
   OrphanAlert,
   ProcScopeSnapshot,
 } from "@procscope/protocol";
@@ -96,7 +98,7 @@ export class ProcScopeEngine {
   private tail = new LogTailBuffer();
   private tokens = new Map<
     string,
-    { scope: string; expires: number; preview?: Map<string, number | null> }
+    { scope: string; expires: number; preview?: ProcessIdentity[] }
   >();
   private owners = new Map<string, AttributionInfo>();
   private snapshots = new Set<(snapshot: ProcScopeSnapshot) => void>();
@@ -143,24 +145,61 @@ export class ProcScopeEngine {
     this.shellHints.set(event.pid, event);
     this.probes.add(event.pid);
   }
+  // Each renderer can attest only to its own tabs. A missing renderer or
+  // failed inventory never contributes a close vote.
+  private observers = new Map<string, { sequence: number; open: Set<string> }>();
+  private overflow = false;
+  private tabClosures = new Set<string>();
   syncOpenTabs(req: SyncTabsRequest): SyncTabsResponse {
+    const { observer, sequence } = req;
+    // Legacy, unsequenced clients may still read counts, never change state.
+    if (!observer?.trim() || observer.length > 128 || sequence === undefined ||
+        !Number.isSafeInteger(sequence) || sequence <= 0)
+      return this.tabCounts();
+    const prior = this.observers.get(observer);
+    if (prior && sequence <= prior.sequence) return this.tabCounts();
     const timestamp = Date.now();
     const base = (sessionId: string) => ({ version: 1, harness: "opencode", sessionId, timestamp }) as const;
-    const open = new Set(req.openSessionIds);
+    if (!prior && this.observers.size >= 128) {
+      // Evicting any watermark permits stale reports to replay. Instead fail
+      // closed until this service instance is disposed, including prior guesses.
+      if (!this.overflow) {
+        this.overflow = true;
+        for (const id of this.tabClosures)
+          if (this.attribution.session(id)?.closedReason === "tab-closed")
+            this.ingest({ ...base(id), type: "session.reopened", reason: "tab-opened" });
+        this.tabClosures.clear();
+      }
+      return this.tabCounts();
+    }
+    const open = new Set(req.tabsEnabled ? req.openSessionIds : []);
     if (req.activeSessionId) open.add(req.activeSessionId);
+    const inventory = req.tabsEnabled && (open.size > 0 || req.draftVisible === true);
+    // A gap advances only the watermark; silence cannot retract an open vote.
+    this.observers.set(observer, {
+      sequence, open: inventory || req.activeSessionId ? open : prior?.open ?? new Set(),
+    });
+    if (!inventory && !req.activeSessionId) return this.tabCounts();
     for (const [id, title] of Object.entries(req.sessionTitles ?? {})) {
-      if (title && this.attribution.session(id)?.title !== title)
+      if (open.has(id) && title && this.attribution.session(id)?.title !== title)
         this.ingest({ ...base(id), type: "session.update", title });
     }
-    if (req.tabsEnabled) {
-      for (const id of open.size ? (req.closedSessionIds ?? []) : []) {
-        if (!open.has(id) && this.attribution.session(id)?.status !== "closed")
-          this.ingest({ ...base(id), type: "session.end", reason: "tab-closed" });
+    if (inventory && !this.overflow) for (const id of req.closedSessionIds ?? []) {
+      if (!prior?.open.has(id) || open.has(id)) continue;
+      if ([...this.observers.values()].some(window => window.open.has(id))) continue;
+      if (this.attribution.session(id)?.status !== "closed") {
+        this.ingest({ ...base(id), type: "session.end", reason: "tab-closed" });
+        this.tabClosures.add(id);
       }
-      for (const id of open)
-        if (this.attribution.session(id)?.closedReason === "tab-closed")
-          this.ingest({ ...base(id), type: "session.reopened", reason: "tab-opened" });
     }
+    for (const id of open) {
+      this.tabClosures.delete(id);
+      if (this.attribution.session(id)?.closedReason === "tab-closed")
+        this.ingest({ ...base(id), type: "session.reopened", reason: "tab-opened" });
+    }
+    return this.tabCounts();
+  }
+  private tabCounts(): SyncTabsResponse {
     let confirmedOrphanCount = 0;
     for (const n of flatten(this.latest?.value.roots ?? [])) {
       const a = n.attribution;
@@ -193,6 +232,9 @@ export class ProcScopeEngine {
   }
   history(q: HistoryQuery = {}) {
     return this.series.query(q);
+  }
+  chart(q: ChartQuery) {
+    return this.series.charts.query(q);
   }
   logs(q: LogQuery) {
     return this.tail.query(q);
@@ -238,8 +280,12 @@ export class ProcScopeEngine {
       } else if (Date.now() - hint.timestamp > 5000) this.shellHints.delete(pid);
       else this.probes.add(pid);
     }
-    const fallback = this.gpu instanceof NvidiaSmiProvider && !this.gpu.available ? null : [];
-    const samples = gpu ? rows.map((p) => ({ ...p, gpu: gpu.get(p.pid) ?? fallback })) : rows;
+    // The GPU provider caches by PID. Never give a replacement process the
+    // old process's cached measurement or turn a missing observation into 0.
+    const gpuAt = this.gpu instanceof NvidiaSmiProvider ? this.gpu.sampledAt : Infinity;
+    const samples = gpu ? rows.map((p) => ({
+      ...p, gpu: p.startedAt <= gpuAt ? gpu.get(p.pid) ?? null : null,
+    })) : rows;
     const snapshot = this.orphan.update(this.attribution.attribute(samples));
     this.owners = new Map(flatten(snapshot.roots).map((n) => [identity(n.sample), { ...n.attribution }]));
     this.series.append(snapshot);
@@ -257,31 +303,43 @@ export class ProcScopeEngine {
     return token;
   }
   async killTree(req: KillTreeRequest) {
+    const token = req.dryRun ? undefined : this.tokens.get(req.confirmationToken);
+    if (!req.dryRun) this.tokens.delete(req.confirmationToken);
     if (this.disposed || this.killing) throw new Error("engine unavailable");
     try {
-      const token = req.dryRun ? undefined : this.tokens.get(req.confirmationToken);
-      if (!req.dryRun) this.tokens.delete(req.confirmationToken);
       // A new or recycled descendant must not inherit an earlier confirmation,
       // even if a later collection assigned it to the same session.
-      const preview = token?.preview;
+      const agreed = (frame: ProcScopeSnapshot | undefined, plan: Pick<KillTreeResult, "identities" | "candidates">) => {
+        const root = flatten(frame?.roots ?? []).find(n => n.sample.pid === req.pid);
+        return !!root && matchesPlan(root, plan) && flatten([root]).every(({ attribution: a }) =>
+          a.sessionId === req.sessionId && a.harness === root.attribution.harness &&
+          a.confidence >= 0.95 && ["pid-lineage", "inherited-detached", "env-token"].includes(a.method));
+      };
+      const identities = token?.preview;
       const source = this.latest?.value;
-      const owners = preview ? new Map([...this.owners].filter(([key]) => preview.has(key))) : this.owners;
-      this.killing = this.terminator.killTree(
-        { ...req },
-        owners,
-        !!token && token.scope === scope(req) && token.expires > Date.now() && !!preview,
-        preview,
-      );
+      this.killing = (async () => {
+        const preview = identities && new Map(identities.map(p => [identity(p), p.parentPid]));
+        // A changed attribution/parent in the ownership refresh is a veto even
+        // if the next raw planning sample happens to resemble the old tree.
+        const exact = identities && agreed(await this.snapshot(), {
+          identities, candidates: identities.map(p => p.pid),
+        });
+        const owners = preview ? new Map([...this.owners].filter(([key]) => preview.has(key))) : this.owners;
+        return this.terminator.killTree(
+          { ...req }, owners,
+          !!token && token.scope === scope(req) && token.expires > Date.now() && !!exact,
+          preview,
+        );
+      })();
       const result = await this.killing;
       if (!req.dryRun && this.latest) this.latest.at = 0;
       if (req.dryRun && result.candidates.length && !result.blocked.length && !this.disposed) {
-        result.confirmationToken = this.issueKillToken(req);
-        const pids = new Set(result.candidates);
-        this.tokens.get(result.confirmationToken)!.preview = new Map(
-          flatten(source?.roots ?? [])
-            .filter((n) => pids.has(n.sample.pid))
-            .map((n) => [identity(n.sample), n.sample.parentPid]),
-        );
+        if (!agreed(source, result) || (source !== this.latest?.value && !agreed(this.latest?.value, result))) {
+          result.blocked.push({ pid: req.pid, code: "confirmation-required" });
+        } else {
+          result.confirmationToken = this.issueKillToken(req);
+          this.tokens.get(result.confirmationToken)!.preview = result.identities!.map(p => ({ ...p }));
+        }
       }
       return result;
     } finally {

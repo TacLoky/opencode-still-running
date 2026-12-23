@@ -42,8 +42,11 @@ async function synthetic() {
         pid: p.pid,
         startedAt: p.startedAt,
       });
-    engine.syncOpenTabs({ tabsEnabled: true, openSessionIds: ["bench"] });
-    engine.syncOpenTabs({ tabsEnabled: true, openSessionIds: [] });
+    const tabs = { tabsEnabled: true, observer: "bench-window" };
+    engine.syncOpenTabs({ ...tabs, sequence: 1, openSessionIds: ["bench", "other"] });
+    if (engine.syncOpenTabs({ ...tabs, sequence: 2, openSessionIds: [] }).closedSessionCount)
+      throw Error("Empty inventory must not close a session");
+    engine.syncOpenTabs({ ...tabs, sequence: 3, openSessionIds: ["other"], closedSessionIds: ["bench"] });
     const ms = [];
     for (let i = -5; i < 100; i++) {
       const t = performance.now();

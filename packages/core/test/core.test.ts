@@ -123,7 +123,7 @@ test("confirmation cannot authorize a new descendant added after preview", async
       confirmationToken: preview.confirmationToken!,
     });
     expect(result.killed).toEqual([]);
-    expect(result.blocked).toEqual([{ pid: leaf.pid, code: "weak-attribution" }]);
+    expect(result.blocked).toEqual([{ pid: child.pid, code: "confirmation-required" }]);
   } finally {
     await engine.dispose();
   }
@@ -338,8 +338,9 @@ test("tab disappearance, disabled tabs, live ownership, rename and reopen", asyn
     },
     orphan: { closedSuspectedMs: 0, closedGraceMs: 0 },
   });
+  let sequence = 0;
   const sync = (ids: string[], enabled = true, closedSessionIds: string[] = []) =>
-    engine.syncOpenTabs({ openSessionIds: ids, tabsEnabled: enabled, closedSessionIds, sessionTitles: { s: "Build" } });
+    engine.syncOpenTabs({ observer: "desktop", sequence: ++sequence, openSessionIds: ids, tabsEnabled: enabled, closedSessionIds, sessionTitles: { s: "Build" } });
   const only = () => engine.getLatestSnapshot({ closedSessionsOnly: true });
   try {
     engine.ingest({ ...base, type: "session.start", title: "old", cwd: "work" });
@@ -348,6 +349,7 @@ test("tab disappearance, disabled tabs, live ownership, rename and reopen", asyn
     expect(sync([], false).closedSessionCount).toBe(0);
     expect(sync([]).closedSessionCount).toBe(0);
     expect(sync(["other"]).closedSessionCount).toBe(0);
+    expect(sync(["s", "other"]).closedSessionCount).toBe(0);
     expect(sync(["other"], true, ["s"]).closedSessionCount).toBe(1);
     const snapshot = await only();
     expect(snapshot.totals.processCount).toBe(2);

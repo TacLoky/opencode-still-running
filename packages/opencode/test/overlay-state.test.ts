@@ -9,7 +9,7 @@ import {
   result,
   row,
   select,
-  sessionTrees as trees,
+  trees,
   truncate,
 } from "../src/overlay-state.js";
 import type { AttributedProcessNode as Node, ProcScopeSnapshot } from "../src/rpc.js";
@@ -47,7 +47,7 @@ const make = (pid: number, sessionId: string | null, ended: boolean): Node => ({
 const a = make(10, "a", true),
   b = make(11, "b", false),
   c = make(12, "c", true);
-test("forest excludes host, separates owners, retains descendants and metrics", () => {
+test("global forest preserves anonymous and mixed branches, descendants and metrics", () => {
   const host = make(1, null, false);
   host.children = [{ ...a, children: [make(14, "a", true), b] }, c];
   const snapshot: ProcScopeSnapshot = {
@@ -57,10 +57,10 @@ test("forest excludes host, separates owners, retains descendants and metrics", 
     totals: aggregateMetrics([]),
   };
   const roots = trees(snapshot);
-  expect(roots.map((n) => n.sample.pid)).toEqual([10, 11, 12]);
-  expect(roots.filter(closed)).toHaveLength(2);
-  const text = row(roots[0]!, 3020);
-  for (const word of ["确认孤儿", "Build", "Tab已关闭", "3s", "PID 10 +1", "RAM 2MB", "VRAM 4MB", "1234"])
+  expect(roots.map((n) => n.sample.pid)).toEqual([1]);
+  expect(roots[0]!.children.filter(closed)).toHaveLength(2);
+  const text = row(roots[0]!.children[0]!, 3020);
+  for (const word of ["已关闭残留", "Build", "Tab已关闭", "3s", "PID 10 +2", "RAM 3MiB", "VRAM 6MiB", "1234"])
     expect(text).toContain(word);
   expect(detail(roots[0]!)).toContain("  14 worker");
   expect(truncate("ab\x1bc")).toBe("ab c");
@@ -89,13 +89,14 @@ test("preview binds target, mode and token; navigation cannot retarget a confirm
     expect(request).toEqual({ pid: 10, sessionId: "a", startedAt: 10, force: k === "f", dryRun: true });
     const response = {
       dryRun: true,
-      candidates: [14, 10],
+      candidates: [10],
+      identities: [{ pid: 10, startedAt: 10, parentPid: null }],
       confirmationToken: "one",
       blocked: [],
       killed: [],
     };
-    const pending = result(preview.view, request, response, "Build");
-    expect(pending.pending?.pids).toEqual([14, 10]);
+    const pending = result(preview.view, request, response, "Build", false, a);
+    expect(pending.pending?.pids).toEqual([10]);
     expect(key(pending, [a, c], "j").view.index).toBe(0);
     expect(key(pending, [c], "enter").request).toBeUndefined();
     for (const cancel of ["escape", "n"]) {
@@ -123,7 +124,7 @@ test("preview binds target, mode and token; navigation cannot retarget a confirm
       { ...response, blocked: [{ pid: 14, code: "protected" }] },
       "Build",
     );
-    expect(blocked.message).toContain("14: protected");
+    expect(blocked.message).toContain("14: 受保护的进程");
     expect(key(blocked, [a], "y").request).toBeUndefined();
   }
 });

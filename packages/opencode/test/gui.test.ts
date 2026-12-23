@@ -2,6 +2,23 @@ import { expect, test } from "bun:test";
 import type { AttributedProcessNode as Node } from "@procscope/protocol";
 import { confirm, preview, removed, response, reviewed, summary, tabState } from "../src/gui-state.js";
 import { initial } from "../src/overlay-state.js";
+import { english, plots } from "../src/presentation.js";
+
+test("time bins retain real gaps and zero observations in both languages", () => {
+  expect(english("zh-Hans")).toBe(false);
+  expect(english("en-US")).toBe(true);
+  const data = {
+    until: 60000,
+    points: [0, 1000, 60000].map(timestamp => ({
+      timestamp, cpu: timestamp ? 10 : 0, rss: 1048576, read: 0, write: null, gpu: null, vram: null,
+    })),
+  };
+  expect(plots(data, 1, 4, true)).toEqual([
+    "CPU █··█  10.00%", "RSS █··█  1.00MiB", "GPU No data", "VRAM No data",
+    "Read ▁··▁  0.00MiB/s", "Write No data",
+  ]);
+  expect(plots(data, 1, 4, false)).toContain("GPU：无数据");
+});
 
 function worker(pid: number, sessionId: string, closed = false): Node {
   return {
@@ -77,12 +94,46 @@ test("missing, empty or inconsistent tab views cannot close sessions", () => {
   expect(removed([a, b], [], [])).toBeUndefined();
   expect(removed([a, b], [a], ["a", "b"])).toBeUndefined();
   expect(removed([a, b], [b, a], ["a", "b"])).toBeUndefined();
-  expect(removed([a, b], [a], ["a"])).toBe("b");
+  expect(removed([a, b], [a], ["a"])).toEqual(["b"]);
+  const draft = { id: "new", server: "local", kind: "draft", title: "New" };
+  expect(removed([a, b], [draft], [])).toEqual(["a", "b"]);
+  expect(removed([a], [draft], ["a"])).toBeUndefined();
+  expect(removed([a], [{ ...a, sessionId: "b" }], ["b"])).toBeUndefined();
+  expect(removed([a, { ...a, id: "second" }], [a], ["a"])).toBeUndefined();
+});
+
+test("a preview cannot authorize recycled, reparented, duplicate, partial or differently owned descendants", () => {
+  const root = worker(45, "s"), child = worker(46, "s"), leaf = worker(47, "s");
+  child.sample.parentPid = 45;
+  leaf.sample.parentPid = 46;
+  root.children = [child];
+  child.children = [leaf];
+  const ids = [leaf, child, root].map(({ sample: { pid, parentPid, startedAt } }) => ({ pid, parentPid, startedAt }));
+  const reply = { dryRun: true, candidates: [47, 46, 45], confirmationToken: "t", blocked: [], killed: [] };
+  const [a, b, c] = [ids[0]!, ids[1]!, ids[2]!];
+  for (const identities of [[{ ...a, startedAt: 13 }, b, c], [{ ...a, parentPid: 45 }, b, c],
+    [a, a, c], [b, c], [b, a, c], [a, b, c, c], []]) {
+    expect(reviewed(root, false, { ...reply, identities, candidates: identities.map(p => p.pid) }).pending).toBeUndefined();
+  }
+  expect(reviewed(root, false, reply).pending).toBeUndefined();
+  const ok = { ...reply, identities: ids };
+  const pending = reviewed(root, false, ok);
+  expect(confirm(pending, root)?.dryRun).toBe(false);
+  leaf.sample.startedAt++;
+  expect(confirm(pending, root)).toBeUndefined();
+  leaf.sample.startedAt--;
+  leaf.attribution.sessionId = "other";
+  expect(reviewed(root, false, ok).pending).toBeUndefined();
+  expect(confirm(pending, root)).toBeUndefined();
+  leaf.attribution.sessionId = "s";
+  leaf.attribution.confidence = 0.7;
+  expect(reviewed(root, false, ok).pending).toBeUndefined();
+  expect(confirm(pending, root)).toBeUndefined();
 });
 
 test("both termination modes require a matching, unblocked preview and explicit confirm", () => {
   const node = worker(45, "s");
-  const reply = { dryRun: true, candidates: [45], confirmationToken: "one", killed: [], blocked: [] };
+  const reply = { dryRun: true, candidates: [45], identities: [{ pid: 45, startedAt: 12, parentPid: null }], confirmationToken: "one", killed: [], blocked: [] };
   for (const force of [true, false]) {
     expect(preview(node, force)).toEqual({ pid: 45, startedAt: 12, sessionId: "s", force, dryRun: true });
     const view = reviewed(node, force, reply);

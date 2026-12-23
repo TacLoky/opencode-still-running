@@ -85,7 +85,11 @@ public class Scope {
   int size=32768;
   var path=new System.Text.StringBuilder(size);
   if(!QueryFullProcessImageName(h,0,path,ref size))return false;
-  var root=Environment.GetFolderPath(Environment.SpecialFolder.UserProfile)+@"\.cache\opencode\bin\opencode-pty\";
+  // A custom cache is a separate host boundary, not an extra search root.
+  var cache=Environment.GetEnvironmentVariable("XDG_CACHE_HOME");
+  if(String.IsNullOrEmpty(cache))cache=Environment.GetFolderPath(Environment.SpecialFolder.UserProfile)+@"\.cache";
+  if(!System.Text.RegularExpressions.Regex.IsMatch(cache,@"^[A-Za-z]:[\\/]"))return false;
+  var root=System.IO.Path.GetFullPath(cache).TrimEnd('\\')+@"\opencode\bin\opencode-pty\";
   if(!path.ToString().StartsWith(root,StringComparison.OrdinalIgnoreCase)||
      !System.Text.RegularExpressions.Regex.IsMatch(path.ToString().Substring(root.Length),@"^[^\\]+\\opencode-pty\.exe$",System.Text.RegularExpressions.RegexOptions.IgnoreCase))return false;
   IntPtr token;
@@ -153,11 +157,11 @@ public class Scope {
      if(children.ContainsKey(pid))foreach(int child in children[pid])queue.Enqueue(child);
     }
     Memory m=new Memory(); m.size=Marshal.SizeOf(m);
-    GetProcessMemoryInfo(h,ref m,m.size);
+    bool rssAvailable=GetProcessMemoryInfo(h,ref m,m.size);
     Io io; bool ok=GetProcessIoCounters(h,out io);
     ports[pid]=new List<object>();
     rows.Add(new {pid,ptyHost,parentPid=e.parent,name=e.name,startedAt=(start-116444736000000000L)/10000,
-     timestamp,cpuMs=(k+u)/10000.0,rssBytes=m.working.ToUInt64(),commandLine=tree?cache[pid]:null,
+     timestamp,cpuMs=(k+u)/10000.0,rssAvailable,rssBytes=m.working.ToUInt64(),commandLine=tree?cache[pid]:null,
      read=ok?(long?)io.read:null,write=ok?(long?)io.write:null,ports=ports[pid]});
    } finally {CloseHandle(h);}
   }

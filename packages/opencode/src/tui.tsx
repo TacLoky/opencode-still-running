@@ -37,7 +37,7 @@ export const reactiveText: TextRenderer = (read, cleanup) =>
 import { RPC_DEFINITION, type ProcScopeSnapshot, type AttributedProcessNode as Node } from "./rpc.js";
 import {
   closed,
-  sessionTrees,
+  trees,
   select,
   identity,
   initial,
@@ -45,11 +45,12 @@ import {
   result,
   row,
   title,
-  resources,
   detail,
   truncate,
   clean,
 } from "./overlay-state.js";
+import { entries, restriction, shape, summary } from "./gui-state.js";
+import { english } from "./presentation.js";
 
 export function resolveColors(theme: Plugin.Context["theme"] | undefined) {
   const t = theme?.text,
@@ -79,6 +80,11 @@ function line(read: () => string, color: () => unknown, click?: () => void, high
   return node;
 }
 export function setup(context: Plugin.Context) {
+  const [en, setEn] = createSignal(english(process.env.LC_ALL || process.env.LC_MESSAGES || process.env.LANG));
+  const t = (zh: string, eng: string) => en() ? eng : zh;
+  const observer = `tui:${Date.now()}:${Math.random()}`;
+  let previous: string[] = [], candidate = "", sequence = 0;
+  let tabEpoch = 0, baselineEpoch = -1;
   const rpc = context.client.rpc(RPC_DEFINITION);
   const abort = new AbortController(),
     options = { signal: abort.signal };
@@ -86,6 +92,7 @@ export function setup(context: Plugin.Context) {
   const [expanded, setExpanded] = createSignal(prefs.expanded);
   const [roots, setRoots] = createSignal<Node[]>([]),
     [online, setOnline] = createSignal(false);
+  const [stats, setStats] = createSignal(summary([]));
   const colors = () => resolveColors(context.theme);
   const toast = (message: string) => {
     if (!options.signal.aborted) context.ui.toast.show({ title: "Still Running?", message, duration: 9000 });
@@ -96,6 +103,58 @@ export function setup(context: Plugin.Context) {
     refreshing = false,
     again = false;
   let updateOverlay: (() => void) | undefined;
+  async function syncTabs() {
+    try {
+      const tabsEnabled = context.ui.tabs.enabled();
+      if (!tabsEnabled) tabEpoch++;
+      const epoch = tabEpoch;
+      const route = context.ui.router.current();
+      const activeSessionId = route.type === "session" ? route.sessionID : undefined;
+      if (!tabsEnabled) {
+        candidate = "";
+        // A route alone can attest to an open session in a tabless TUI.
+        // It must never replace an existing multi-tab vote or seed a close.
+        if (!previous.length && activeSessionId) await rpc.syncTabs({
+          observer, sequence: ++sequence, tabsEnabled, openSessionIds: [], activeSessionId,
+        }, options);
+        return;
+      }
+      const tabs = context.ui.tabs.list();
+      const active = tabs.filter(t => t.active);
+      const ids = tabs.map(tab => tab.sessionID).sort();
+      // Partial lists are not inventories. Even sending a partial list with
+      // no explicit closes would erase the server's prior open votes.
+      if (!ids.length || ids.some(id => !id?.trim()) || new Set(ids).size !== ids.length ||
+          active.length !== 1 || !activeSessionId || active[0]!.sessionID !== activeSessionId) {
+        candidate = "";
+        return;
+      }
+      const lost = previous.filter(id => !ids.includes(id));
+      const replacement = ids.some(id => !previous.includes(id));
+      // A switch to a different set is ambiguous. Wait for stabilization
+      // before rebasing, but never announce removals during that transition.
+      if (lost.length) {
+        const proof = JSON.stringify([ids, activeSessionId]);
+        if (candidate !== proof) {
+          candidate = proof;
+          return;
+        }
+      }
+      candidate = "";
+      const titles = Object.fromEntries(tabs.map(tab => [tab.sessionID, tab.title ?? ""]));
+      await rpc.syncTabs({
+        observer, sequence: ++sequence, tabsEnabled, openSessionIds: ids,
+        closedSessionIds: baselineEpoch === epoch && !replacement ? lost : [],
+        activeSessionId,
+        sessionTitles: titles,
+      }, options);
+      previous = ids;
+      baselineEpoch = epoch;
+    } catch {
+      // Retain only the last acknowledged full inventory across failures.
+      candidate = "";
+    }
+  }
   async function refresh() {
     if (options.signal.aborted) return;
     if (refreshing) {
@@ -105,29 +164,13 @@ export function setup(context: Plugin.Context) {
     refreshing = true;
     clearTimeout(timer);
     try {
-      const tabs = context.ui.tabs.list();
-      const tabsEnabled = context.ui.tabs.enabled();
-      let activeSessionId = tabsEnabled ? tabs.find((t) => t.active)?.sessionID : undefined;
-      if (activeSessionId === undefined) {
-        const route = context.ui.router.current();
-        if (route.type === "session") activeSessionId = route.sessionID;
-      }
-      const titles = Object.fromEntries(context.data.session.list().map((s) => [s.id, s.title ?? ""]));
-      for (const t of tabs) if (t.title && !titles[t.sessionID]) titles[t.sessionID] = t.title;
-      const ids = new Set(tabs.flatMap((t) => [t.sessionID, ...context.data.session.family(t.sessionID)]));
-      await rpc.syncTabs(
-        {
-          tabsEnabled,
-          openSessionIds: [...ids],
-          activeSessionId: activeSessionId ?? null,
-          sessionTitles: titles,
-        },
-        options,
-      ).catch(() => undefined);
+      await syncTabs();
       if (options.signal.aborted) return;
       const snapshot: ProcScopeSnapshot = await rpc.snapshot({ harness: "opencode" }, options);
       if (options.signal.aborted) return;
-      const next = sessionTrees(snapshot);
+      const forest = trees(snapshot);
+      const next = entries(forest).map(r => r.node);
+      setStats(summary(forest));
       setRoots(next);
       setOnline(true);
       updateOverlay?.();
@@ -140,9 +183,15 @@ export function setup(context: Plugin.Context) {
       });
       seen = current;
       if (fresh.length)
-        toast(`已关闭对话“${truncate(title(fresh[0]!))}”等新增${fresh.length}个残存进程树，输入/orphans查看`);
+        toast(t(`已关闭对话“${truncate(title(fresh[0]!))}”等新增${fresh.length}个残留进程，输入/orphans查看`,
+          `${fresh.length} new processes from closed sessions · /orphans`));
     } catch {
-      if (!options.signal.aborted) setOnline(false);
+      if (!options.signal.aborted) {
+        candidate = "";
+        setOnline(false);
+        setRoots([]);
+        updateOverlay?.();
+      }
     } finally {
       refreshing = false;
       if (!options.signal.aborted)
@@ -152,17 +201,13 @@ export function setup(context: Plugin.Context) {
   }
   const release = context.ui.slot({
     append: "sidebar.content",
-    render(props) {
+    render() {
       const leftovers = () => roots().filter(closed);
       const summary = () => {
-        if (!expanded()) return "";
-        if (leftovers().length)
-          return leftovers()
-            .slice(0, 3)
-            .map((n) => `${truncate(title(n))}\n${resources(n)}`)
-            .join("\n");
-        const own = roots().filter((n) => n.attribution.sessionId === props.sessionID);
-        return own.length ? `当前对话：${own.length}个后台进程树` : "";
+        if (!expanded() || !online()) return "";
+        const s = stats();
+        return t(`${s.total}个进程 · ${s.trees}棵树 · ${s.unknown}未关联`, `${s.total} processes · ${s.trees} trees · ${s.unknown} unlinked`) +
+          `\nCPU ${s.cpu} · RSS ${s.rss}\n/stillrunning`;
       };
       // Sidebar mounts are layout events. Polling and tab changes already
       // refresh the shared state; don't subscribe the slot to RPC inputs.
@@ -177,21 +222,21 @@ export function setup(context: Plugin.Context) {
           <box flexDirection="column">
             {line(
               () =>
-                `${expanded() ? "▾" : "▸"} 后台进程 · ${!online() ? "连接中" : leftovers().length ? "⚠ " + leftovers().length + "个已关闭对话残存" : "正常"}`,
+                `${expanded() ? "▾" : "▸"} Still Running?\n${t("后台进程监控", "Process monitor")} · ${!online() ? t("连接中", "Connecting") : leftovers().length ? "⚠ " + leftovers().length + t("个残留进程", " leftovers") : t("正常", "OK")}`,
               () => (leftovers().length ? colors().warning : colors().ok),
               () => {
                 const value = !expanded();
                 setExpanded(value);
                 void save((d) => {
                   d.expanded = value;
-                }).catch(() => toast("无法保存折叠状态"));
+                }).catch(() => toast(t("无法保存折叠状态", "Cannot save sidebar state")));
               },
             )}
             {line(summary, () => colors().base, openOverlay)}
             {line(
-              () => (expanded() && leftovers().length ? "[点击或输入/orphans打开覆盖管理]" : ""),
+              () => (expanded() && leftovers().length ? t("[查看残留 /orphans]", "[Leftovers /orphans]") : ""),
               () => colors().info,
-              openOverlay,
+              () => openOverlay(false),
             )}
           </box>
         );
@@ -199,10 +244,10 @@ export function setup(context: Plugin.Context) {
     },
   });
   let closeOverlay: (() => void) | undefined;
-  function openOverlay() {
+  function openOverlay(all = true) {
     if (closeOverlay || options.signal.aborted) return;
     const local = new AbortController();
-    const [view, setView] = createSignal(initial()),
+    const [view, setView] = createSignal({ ...initial(), all }),
       [logs, setLogs] = createSignal("");
     const list = () => (view().all ? roots() : roots().filter(closed));
     const selected = () => list()[view().index];
@@ -211,16 +256,24 @@ export function setup(context: Plugin.Context) {
       lastSelection: string | undefined;
     let disposeKeys: (() => void) | undefined;
     let disposeView: (() => void) | undefined;
+    let reviewedShape = "";
     function sync() {
       if (busy || local.signal.aborted) return;
-      setView(select(view(), list()));
+      const before = view();
+      const next = select(before, list());
+      const target = list()[next.index];
+      if (before.pending && (!next.pending || !target || restriction(target) || shape(target) !== reviewedShape)) {
+        delete next.pending;
+        next.message = t("目标已变化，已取消", "Target changed; cancelled");
+      }
+      setView(next);
       const n = selected(),
         id = ++revision;
       if (lastSelection !== view().selected) {
         lastSelection = view().selected;
         setLogs("");
       }
-      if (!n) {
+      if (!n?.attribution.sessionId) {
         setLogs("");
         return;
       }
@@ -235,11 +288,11 @@ export function setup(context: Plugin.Context) {
               r.lines
                 .slice(-5)
                 .map((l) => clean(l.text))
-                .join("\n") || "暂无日志",
+                  .join("\n") || t("暂无日志", "No logs"),
             );
         })
         .catch(() => {
-          if (id === revision && !local.signal.aborted) setLogs("日志不可用");
+          if (id === revision && !local.signal.aborted) setLogs(t("日志不可用", "Logs unavailable"));
         });
     }
     function finish() {
@@ -258,7 +311,13 @@ export function setup(context: Plugin.Context) {
     async function input(k: string) {
       if (local.signal.aborted || busy) return;
       if (!online() && ["enter", "y", "x", "f"].includes(k)) {
-        toast("请先刷新后台状态");
+        toast(t("请先刷新后台状态", "Refresh process state first"));
+        return;
+      }
+      if (k === "l" && !view().pending) {
+        setEn(!en());
+        setView({ ...view(), message: "" });
+        sync();
         return;
       }
       const next = key(view(), roots(), k);
@@ -278,12 +337,28 @@ export function setup(context: Plugin.Context) {
       }
       const req = next.request,
         n = selected()!;
+      const guard = restriction(n, en());
+      const before = shape(n);
+      if (guard || (!req.dryRun && before !== reviewedShape)) {
+        setView({ ...next.view, message: guard || t("进程树已变化", "Tree changed") });
+        return;
+      }
       busy = true;
       try {
         const r = await rpc.killTree(req, { signal: local.signal });
-        if (!local.signal.aborted) setView(result(view(), req, r, title(n)));
+        if (!local.signal.aborted) {
+          const reply = result(view(), req, r, title(n), en(), n);
+          if (reply.pending) {
+            const now = selected();
+            if (!now || restriction(now) || shape(now) !== before) {
+              delete reply.pending;
+              reply.message = t("进程树已变化，请重新预览", "Tree changed; preview again");
+            } else reviewedShape = before;
+          }
+          setView(reply);
+        }
       } catch {
-        if (!local.signal.aborted) setView({ ...view(), message: "请求失败，请刷新后检查进程状态" });
+        if (!local.signal.aborted) setView({ ...view(), message: t("请求失败，请刷新后检查进程状态", "Request failed; refresh to verify") });
       } finally {
         busy = false;
         if (!local.signal.aborted) {
@@ -315,6 +390,7 @@ export function setup(context: Plugin.Context) {
             "escape",
             "q",
             "r",
+            "l",
           ].map((bind) => ({
             bind,
             title: "Still Running? · " + bind,
@@ -329,23 +405,21 @@ export function setup(context: Plugin.Context) {
         disposeView = dispose;
         return (
           <box flexDirection="column" paddingLeft={2} paddingRight={2} paddingBottom={1}>
-            <text fg={colors().base} onMouseDown={() => void input("q")}>
-              <span>Still Running? · 已关闭对话孤儿后台管理</span> [Esc关闭]
-            </text>
+            {line(() => "Still Running? · " + t("后台进程监控", "Background processes") + " [L：中文/English]", () => colors().base, () => void input("l"))}
             <box flexDirection="row" gap={2}>
               {line(
-                () => `[1] 已关闭对话残存 (${roots().filter(closed).length})`,
+                () => `[1] ${t("已关闭残留", "Leftovers")} (${roots().filter(closed).length})`,
                 () => (view().all ? colors().muted : colors().warning),
                 () => void input("1"),
               )}
               {line(
-                () => `[2] 全部AI后台进程 (${roots().length})`,
+                () => `[2] ${t("全部后台进程", "All processes")} (${roots().length})`,
                 () => (view().all ? colors().info : colors().muted),
                 () => void input("2"),
               )}
             </box>
             {line(
-              () => (!online() ? "暂时无法读取状态" : !list().length ? "暂无进程" : ""),
+              () => (!online() ? t("暂时无法读取状态", "Status unavailable") : !list().length ? t("暂无进程", "No processes") : ""),
               () => colors().muted,
             )}
             <box
@@ -361,7 +435,7 @@ export function setup(context: Plugin.Context) {
                 return line(
                   () => {
                     const n = list()[index()];
-                    return n ? (active() ? "› " : "  ") + row(n, Date.now()) : "";
+                    return n ? (active() ? "› " : "  ") + row(n, Date.now(), en()) : "";
                   },
                   () => (active() ? colors().selected : colors().base),
                   () => {
@@ -377,11 +451,11 @@ export function setup(context: Plugin.Context) {
             </box>
             <scrollbox height={7}>
               {line(
-                () => (selected() ? detail(selected()!) : ""),
+                () => (selected() ? [restriction(selected()!, en()), detail(selected()!, en())].filter(Boolean).join("\n") : ""),
                 () => colors().base,
               )}
               {line(
-                () => (logs() ? "近期日志\n" + logs() : ""),
+                () => (logs() ? t("近期日志\n", "Recent logs\n") + logs() : ""),
                 () => colors().muted,
               )}
             </scrollbox>
@@ -390,13 +464,13 @@ export function setup(context: Plugin.Context) {
                 () => {
                   const p = view().pending;
                   return p
-                    ? `确认${p.request.force ? "强制" : ""}终止？${p.session} (${clean(p.request.sessionId)})\nPID ${p.pids.join(", ")} · y/Enter确认 · n/Esc取消`
+                    ? `${p.request.force ? t("立即强制结束，数据可能丢失", "Force stop now; risk of data loss") : t("宽限期后强制结束", "Force stop after grace period")} · ${p.session} (${clean(p.request.sessionId)})\nPID ${p.pids.join(", ")} · ${t("y/Enter确认 · n/Esc取消", "y/Enter confirm · n/Esc cancel")}`
                     : view().message;
                 },
                 () => (view().pending ? colors().error : colors().warning),
               )}
             </box>
-            <text fg={colors().muted}>↑↓/jk选择 · Tab切换 · Enter/x终止 · f强制 · r刷新 · Esc/q关闭</text>
+            {line(() => t("↑↓/jk选择 · Tab切换 · Enter/x预览 · f强制预览 · r刷新 · Esc/q关闭", "↑↓/jk select · Tab filter · Enter/x preview · f force preview · r refresh · Esc/q close"), () => colors().muted)}
           </box>
         );
       });
@@ -408,7 +482,7 @@ export function setup(context: Plugin.Context) {
       void refresh();
     } catch {
       finish();
-      toast("无法打开管理窗口");
+      toast(t("无法打开管理窗口", "Cannot open manager"));
     }
   }
   context.keymap.layer(() => ({
@@ -416,13 +490,20 @@ export function setup(context: Plugin.Context) {
     enabled: () => !options.signal.aborted,
     commands: [
       {
-        id: "procscope.orphans",
-        title: "Still Running? · 管理孤儿后台进程",
-        slash: { name: "orphans", aliases: ["procscope"] },
+        id: "procscope.manage",
+        title: t("Still Running? · 全部后台进程", "Still Running? · All processes"),
+        slash: { name: "stillrunning", aliases: ["procscope"] },
         palette: true,
-        run: openOverlay,
+        run: () => openOverlay(),
       },
-      { id: "procscope.refresh", title: "Still Running? · 刷新后台状态", palette: true, run: refresh },
+      {
+        id: "procscope.orphans",
+        title: t("Still Running? · 已关闭残留", "Still Running? · Leftovers"),
+        slash: { name: "orphans" },
+        palette: true,
+        run: () => openOverlay(false),
+      },
+      { id: "procscope.refresh", title: t("Still Running? · 刷新后台状态", "Still Running? · Refresh"), palette: true, run: refresh },
     ],
   }));
   const events = [
@@ -437,11 +518,26 @@ export function setup(context: Plugin.Context) {
   const stopWatching = host.createRoot((dispose) => {
     let last = "";
     host.createRenderEffect(() => {
-      const state = JSON.stringify([
-        context.ui.tabs.enabled(),
-        context.ui.tabs.list().map((t) => [t.sessionID, t.active, t.title]),
-      ]);
-      if (last && state !== last) queueMicrotask(() => void refresh());
+      let state: string;
+      try {
+        const enabled = context.ui.tabs.enabled();
+        // Do not infer across a disabled interval, even when an earlier
+        // report is still waiting for its acknowledgement.
+        if (!enabled) tabEpoch++;
+        const route = context.ui.router.current();
+        state = JSON.stringify([
+          enabled, route.type === "session" ? route.sessionID : null,
+          enabled ? context.ui.tabs.list().map(t => [t.sessionID, t.active, t.title]) : [],
+        ]);
+      } catch {
+        candidate = "";
+        return;
+      }
+      // A transient intermediate state can disappear before the queued poll.
+      if (last && state !== last) {
+        candidate = "";
+        queueMicrotask(() => void refresh());
+      }
       last = state;
     });
     return dispose;

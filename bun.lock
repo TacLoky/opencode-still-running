@@ -15,14 +15,14 @@
     },
     "packages/collector": {
       "name": "@procscope/collector",
-      "version": "0.1.0",
+      "version": "0.1.1",
       "dependencies": {
         "@procscope/protocol": "workspace:*",
       },
     },
     "packages/core": {
       "name": "@procscope/core",
-      "version": "0.1.0",
+      "version": "0.1.1",
       "dependencies": {
         "@procscope/collector": "workspace:*",
         "@procscope/protocol": "workspace:*",
@@ -30,7 +30,7 @@
     },
     "packages/opencode": {
       "name": "opencode-still-running",
-      "version": "0.1.0",
+      "version": "0.1.1",
       "dependencies": {
         "@procscope/core": "workspace:*",
         "@procscope/protocol": "workspace:*",
@@ -50,7 +50,7 @@
     },
     "packages/protocol": {
       "name": "@procscope/protocol",
-      "version": "0.1.0",
+      "version": "0.1.1",
     },
   },
   "packages": {

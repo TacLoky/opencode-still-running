@@ -14,6 +14,8 @@ jobs:
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - uses: oven-sh/setup-bun@v2
         with:
           bun-version: 1.5.0
@@ -24,3 +26,13 @@ jobs:
       - run: bun test
       - run: bun test --conditions=browser packages/opencode/test/reactivity.test.ts
       - run: bun run release:zip
+      - name: Verify the packaged ZIP and checksum
+        shell: pwsh
+        run: |
+          $version = (Get-Content -Raw package.json | ConvertFrom-Json).version
+          if ($version -notmatch '\A[0-9]+\.[0-9]+\.[0-9]+\z') { throw 'Invalid version' }
+          Set-Location dist/release
+          $zip = "opencode-still-running-v$version.zip"
+          if ((Get-Item -LiteralPath $zip).Length -eq 0) { throw 'Empty archive' }
+          $hash = (Get-FileHash -LiteralPath $zip -Algorithm SHA256).Hash.ToLowerInvariant()
+          if ((Get-Content -Raw SHA256SUMS) -cne "$hash  $zip`n") { throw 'Invalid SHA256SUMS' }

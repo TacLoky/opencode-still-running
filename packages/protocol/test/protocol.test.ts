@@ -211,10 +211,26 @@ describe("portable RPC", () => {
     expect(accepts(methods.killTree.output, result)).toBe(true);
     for (const confirmationToken of [null, "one-use", "", 42])
       expect(accepts(methods.killTree.output, { ...result, confirmationToken })).toBe(
-        confirmationToken === null || confirmationToken === "one-use",
+        confirmationToken === null,
       );
+    const ok = { ...result, blocked: [], candidates: [42], confirmationToken: "one-use" };
+    const p = { pid: 42, startedAt: 1, parentPid: null };
+    expect(accepts(methods.killTree.output, { ...ok, identities: [p] })).toBe(true);
+    for (const identities of [undefined, [], [p, p], [{ ...p, pid: 43 }], [{ pid: 42, startedAt: 1 }]])
+      expect(accepts(methods.killTree.output, { ...ok, identities })).toBe(false);
+    expect(accepts(methods.killTree.output, { ...ok, candidates: [42, 42], identities: [p, p] })).toBe(false);
     result.blocked[0]!.code = "unknown";
     expect(accepts(methods.killTree.output, result)).toBe(false);
+  });
+  test("reports have paired observer and positive monotonic sequence fields or are legacy read-only", () => {
+    const schema = methods.syncTabs.input;
+    const base = { tabsEnabled: true, openSessionIds: ["a"] };
+    expect(accepts(schema, base)).toBe(true);
+    expect(accepts(schema, { ...base, observer: "w", sequence: 1 })).toBe(true);
+    expect(accepts(schema, { ...base, observer: "w" })).toBe(false);
+    expect(accepts(schema, { ...base, sequence: 1 })).toBe(false);
+    for (const sequence of [0, -1, 0.1, Infinity, Number.MAX_SAFE_INTEGER + 1, "1"])
+      expect(accepts(schema, { ...base, observer: "w", sequence })).toBe(false);
   });
   test("bounded logs", () => {
     expect(accepts(methods.logs.input, { sessionId: "s", limit: 1000 })).toBe(true);

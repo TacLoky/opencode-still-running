@@ -38,9 +38,10 @@ export function delta(current: Counters, previous?: Counters, cores = 1) {
   const elapsed = current.timestamp - (last?.timestamp ?? current.timestamp);
   const rate = (a: number, b: number) => (elapsed > 0 ? Math.max(0, a - b) / elapsed : 0);
   return {
+    ...(elapsed > 0 ? {} : { cpuAvailable: false }),
     cpuPercent: Math.min(100, (100 * rate(current.cpuMs, last?.cpuMs ?? 0)) / cores),
     io:
-      current.read === null || current.write === null
+      elapsed <= 0 || current.read === null || current.write === null || last?.read == null || last.write === null
         ? null
         : {
             readBytesPerSec: 1000 * rate(current.read, last?.read ?? current.read),

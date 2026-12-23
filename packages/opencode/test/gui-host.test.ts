@@ -41,7 +41,7 @@ const proc = (
   sample: {
     pid,
     startedAt: pid,
-    parentPid: null,
+    parentPid: pid === 23 ? 22 : pid > 500 ? 500 : null,
     timestamp: 200,
     io: null,
     gpu: null,
@@ -91,12 +91,24 @@ test("shipped Desktop bundle: home, global tree, filters, selection, actions and
   const abandoned = proc(22, "old", true, [proc(23, "old", true)]);
   const tree = proc(20, null, false, [proc(21, "other", false, [abandoned])]);
   let roots = [tree, proc(24, null), proc(25, "live"), proc(26, null), abandoned];
+  let live = ["a", "b", "c"];
+  let inventory: string[] | undefined, failed = false, hold = false, release!: () => void;
+  let leafStart = 23, leafParent = 22;
+  const syncs: { closedSessionIds: string[]; openSessionIds: string[]; sequence: number }[] = [];
   const services = {
+    I18n: { Locale: () => ({ tag: "zh-CN" }) },
     Server: {
       Connected: signal("network"),
       async RpcAsync(id: string, method: string, req: unknown, options: { server: string }) {
         expect([id, options.server]).toEqual(["procscope", "local"]);
-        if (method === "syncTabs") throw Error("unsupported");
+        if (method === "syncTabs") {
+          syncs.push(req as typeof syncs[number]);
+          if (hold) {
+            hold = false;
+            await new Promise<void>(done => { release = done; });
+          }
+          return { ok: true, status: 200, json: { output: { closedSessionCount: 0, confirmedOrphanCount: 0 } } };
+        }
         if (method === "snapshot") {
           snapshots++;
           expect(req).toEqual({ harness: "opencode" });
@@ -114,6 +126,12 @@ test("shipped Desktop bundle: home, global tree, filters, selection, actions and
             json: JSON.parse(JSON.stringify(malformed ?? { output })),
           };
         }
+        if (method === "history") {
+          const { tree } = req as { tree?: { pid: number } };
+          return { ok: true, status: 200, json: { output: { until: 10000, points: [
+            { timestamp: 9900, cpu: tree?.pid ?? 7, rss: 1048576, gpu: null, vram: null, read: null, write: null },
+          ] } } };
+        }
         expect(method).toBe("killTree");
         const request = req as KillTreeRequest;
         kills.push(request);
@@ -126,15 +144,30 @@ test("shipped Desktop bundle: home, global tree, filters, selection, actions and
               candidates,
               killed: request.dryRun ? [] : [23, 22],
               blocked: [],
-              confirmationToken: "mock",
+              ...(request.dryRun && {
+                confirmationToken: "mock",
+                identities: candidates.map(pid => ({
+                  pid, startedAt: pid === 23 ? leafStart : pid, parentPid: pid === 23 ? leafParent : pid > 500 ? 500 : null,
+                })),
+              }),
             },
           },
         };
       },
     },
     Servers: { Current: () => host, List: () => [{ key: "local" }], Changed: signal("server") },
-    Sessions: { Open: () => [], Routed: () => (routed ? { id: routed, serverId: host } : null) },
-    Tabs: { List: () => [], Changed: signal("tabs") },
+    Sessions: {
+      Open: () => {
+        if (failed) throw Error("inventory unavailable");
+        return (inventory ?? live).filter(id => id !== "draft").map(id => ({ id, serverId: "local" }));
+      },
+      Routed: () => (routed ? { id: routed, serverId: host } : null),
+    },
+    Tabs: {
+      List: () => live.map(id => ({ id, server: "local", title: id, kind: id === "draft" ? "draft" : "session",
+        ...(id !== "draft" && { sessionId: id }) })),
+      Changed: signal("tabs"),
+    },
     App: { VisibilityChanged: signal("visible") },
     Layout: { Narrow: () => narrow },
     Dialog: {
@@ -177,7 +210,7 @@ test("shipped Desktop bundle: home, global tree, filters, selection, actions and
     },
     iconButton: (props: Ui) => {
       expect(props.icon).toMatch(/^chevron-(right|down)$/);
-      expect(props.label).toMatch(/^(展开|收起).+/);
+      expect(props.label).toMatch(/^(展开|收起|Expand|Collapse).+/);
       return props;
     },
     text: (text: string, props: Ui) => ({ ...props, text }),
@@ -218,6 +251,92 @@ test("shipped Desktop bundle: home, global tree, filters, selection, actions and
   expect(value("procscope-cpu", footer)).toBe("7.0%");
   expect(value("procscope-memory", footer)).toBe("7.0MiB");
   expect(text(footer)).toContain("残留2个进程");
+  expect(text(footer)).toContain("Still Running?");
+  expect(text(footer)).toContain("后台进程监控");
+  routed = "a";
+  callbacks.tabs!();
+  await tick();
+  expect(syncs.at(-1)?.closedSessionIds).toEqual([]);
+  const baseline = syncs.length;
+  inventory = ["a", "b", "c"];
+  live = ["a"];
+  callbacks.tabs!();
+  await tick();
+  for (let i = 0; i < 3; i++) {
+    failed = i === 1;
+    commands.stillrunning!();
+    await tick();
+  }
+  expect(syncs).toHaveLength(baseline);
+  inventory = undefined;
+  commands.stillrunning!();
+  await tick();
+  expect(syncs.at(-1)?.closedSessionIds).toEqual([]);
+  commands.stillrunning!();
+  await tick();
+  expect(syncs.at(-1)?.closedSessionIds).toEqual(["b", "c"]);
+  routed = "";
+  live = ["draft"];
+  callbacks.tabs!();
+  await tick();
+  commands.stillrunning!();
+  await tick();
+  expect(syncs.at(-1)?.closedSessionIds).toEqual(["a"]);
+  live = ["a"];
+  callbacks.tabs!();
+  await tick();
+  expect(syncs.at(-1)?.openSessionIds).toEqual(["a"]);
+  // A pending close cancelled by reopening cannot consume the baseline.
+  live = ["draft"];
+  callbacks.tabs!();
+  await tick();
+  live = ["a"];
+  callbacks.tabs!();
+  await tick();
+  expect(syncs.at(-1)?.closedSessionIds).toEqual([]);
+  // Closing RPC held in flight; the newer, identical-to-baseline open
+  // inventory must be sent before the older acknowledgement returns.
+  live = ["draft"];
+  callbacks.tabs!();
+  await tick();
+  hold = true;
+  commands.stillrunning!();
+  await tick();
+  expect(syncs.at(-1)?.closedSessionIds).toEqual(["a"]);
+  const pendingCount = syncs.length;
+  commands.stillrunning!();
+  await tick();
+  expect(syncs).toHaveLength(pendingCount);
+  live = ["a"];
+  callbacks.tabs!();
+  await tick();
+  expect(syncs.at(-1)?.openSessionIds).toEqual(["a"]);
+  release();
+  await tick();
+  expect(syncs.every((r, i) => r.sequence > (syncs[i - 1]?.sequence ?? 0))).toBe(true);
+  const beforeEmpty = syncs.length;
+  live = [];
+  callbacks.tabs!();
+  await tick();
+  expect(syncs).toHaveLength(beforeEmpty);
+  expect(syncs.at(-1)?.closedSessionIds).toEqual([]);
+  commands.stillrunning!();
+  await tick();
+  click("全局曲线");
+  await tick();
+  expect(text()).toContain("█  7.00%");
+  click("15分钟");
+  await tick();
+  expect(text()).toContain("最近15分钟");
+  click("English");
+  await tick();
+  expect(text()).toContain("GPU No data");
+  inspect(22);
+  click("Tree history");
+  await tick();
+  expect(text()).toContain("█  22.00%");
+  click("中文");
+  await tick();
   click("管理", footer);
   await tick();
   expect(opened).toBe(dialog.id);
@@ -228,7 +347,7 @@ test("shipped Desktop bundle: home, global tree, filters, selection, actions and
   expect(
     render()
       .filter((x) => x.variant)
-      .slice(0, 4)
+      .slice(2, 6)
       .map((x) => x.text),
   ).toEqual(["全部后台(7)", "已关闭残留(2)", "未关联(3)", "刷新"]);
   const header = render().find((x) => x.key === "process-header")!;
@@ -268,6 +387,17 @@ test("shipped Desktop bundle: home, global tree, filters, selection, actions and
   for (const name of ["PID", "父PID", "已运行", "CPU", "内存", "端口", "命令", "对话"]) {
     expect(fields.some((x) => x.text === name)).toBe(true);
   }
+  for (const [start, parent] of [[24, 22], [23, 21]] as const) {
+    leafStart = start;
+    leafParent = parent;
+    click("正常终止…");
+    await tick();
+    expect(text()).not.toContain("确认执行");
+    expect(text()).toContain("进程树已变化");
+  }
+  expect(kills.splice(0).map(k => k.dryRun)).toEqual([true, true]);
+  leafStart = 23;
+  leafParent = 22;
   click("正常终止…");
   await tick();
   expect(text()).toContain("23 → 22");
@@ -380,7 +510,7 @@ test("shipped Desktop bundle: home, global tree, filters, selection, actions and
   const row = jobs().find((x) => x.key === "job-410-410")!;
   const line = row.children![0]!;
   const [indent, press] = line.children!;
-  expect(flatten(row).find((x) => x.text === "powershell.exe")).toMatchObject({
+  expect(flatten(row).find((x) => /^↳\d+ powershell\.exe$/.test(x.text ?? ""))).toMatchObject({
     size: 16,
     weight: "semibold",
   });

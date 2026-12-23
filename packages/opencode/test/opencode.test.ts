@@ -141,6 +141,7 @@ test("server hooks, cancellable sessions, RPC forwarding and complete disposal",
     await engine.snapshot();
     expect(emitted).toEqual(["orphan"]);
     expect((await rpc.snapshot({ sessionId: "s" })).totals.processCount).toBe(1);
+    expect((await rpc.history({ minutes: 5 })).points.length).toBeGreaterThan(0);
     expect((await rpc.syncTabs({ openSessionIds: [], tabsEnabled: true })).closedSessionCount).toBe(1);
     expect((await rpc.logs({ sessionId: "s", limit: 10 })).lines).toMatchObject([
       { pid: 81002, text: "[redacted]" },

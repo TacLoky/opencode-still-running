@@ -4,41 +4,33 @@ import type {
   KillTreeResult,
   ProcScopeSnapshot,
 } from "@procscope/protocol";
-import { aggregateMetrics } from "@procscope/protocol";
+import { aggregateMetrics, matchesPlan, type ProcessIdentity } from "@procscope/protocol";
+import { reasons } from "./presentation.js";
 export const clean = (s: string) => s.replace(/[\x00-\x1f\x7f-\x9f]/g, " ");
 export const truncate = (s: string, n = 24) =>
   clean(s).length > n ? clean(s).slice(0, n - 1) + "…" : clean(s);
 export const identity = (n: Node) =>
   JSON.stringify([n.attribution.sessionId, n.sample.pid, n.sample.startedAt]);
-// The terminal groups *attributed* trees for its session-specific controls.
-// Desktop uses the intact OS forest, including anonymous branches.
-export function sessionTrees(snapshot?: ProcScopeSnapshot) {
-  const roots: Node[] = [];
-  const visit = (n: Node, parent?: Node) => {
-    const id = n.attribution.sessionId;
-    const copy: Node = { ...n, children: [] };
-    if (id) (parent?.attribution.sessionId === id ? parent.children : roots).push(copy);
-    for (const child of n.children) visit(child, id ? copy : undefined);
-  };
-  for (const root of snapshot?.roots ?? []) visit(root);
-  return roots;
-}
 export function trees(snapshot: ProcScopeSnapshot) {
   const roots: Node[] = [];
   const seen = new Set<string>();
-  const add = (n: Node, dest: Node[]) => {
+  const stack = snapshot.roots.map(n => ({ n, dest: roots })).reverse();
+  while (stack.length) {
+    const { n, dest } = stack.pop()!;
     const key = `${n.sample.pid}:${n.sample.startedAt}`;
-    if (seen.has(key)) return;
+    if (seen.has(key)) continue;
     seen.add(key);
     const children: Node[] = [];
     dest.push({ ...n, children });
-    for (const child of n.children) add(child, children);
-  };
-  for (const n of snapshot.roots) add(n, roots);
+    for (let i = n.children.length - 1; i >= 0; i--) stack.push({ n: n.children[i]!, dest: children });
+  }
   return roots;
 }
-export const closed = (n: Node) => n.attribution.sessionClosedAt !== null;
-export function reason(value: string | null) {
+export const closed = (n: Node) => !!n.attribution.sessionId && n.attribution.sessionClosedAt != null &&
+  ["tab-closed", "session.archived", "session.deleted"].includes(n.attribution.sessionClosedReason ?? "");
+export function reason(value: string | null, en = false) {
+  if (en) return value === "tab-closed" ? "Tab closed" : value === "session.archived" ? "Archived" :
+    value === "session.deleted" ? "Deleted" : clean(value ?? "");
   if (value?.startsWith("interrupted:")) return "已中断·" + clean(value.slice(12));
   switch (value) {
     case "tab-closed":
@@ -59,34 +51,35 @@ export function elapsed(ms: number) {
       ? Math.floor(sec / 60) + "m" + (sec % 60) + "s"
       : Math.floor(sec / 3600) + "h" + Math.floor((sec % 3600) / 60) + "m";
 }
-const mb = (n: number | null) => (n === null ? "—" : Math.round(n / 1048576) + "MB");
-export function resources(root: Node) {
+const mb = (n: number | null) => (n === null ? "—" : Math.round(n / 1048576) + "MiB");
+export function resources(root: Node, en = false) {
   const nodes = [root];
   for (const n of nodes) nodes.push(...n.children);
   const samples = nodes.map((n) => n.sample),
     m = aggregateMetrics(samples);
   const ports = samples.flatMap((p) => p.ports?.map((x) => x.port) ?? []);
-  return `PID ${root.sample.pid}${nodes.length > 1 ? " +" + (nodes.length - 1) : ""} ${clean(root.sample.name)} · CPU ${m.cpuPercent.toFixed(1)}% · RAM ${mb(m.rssBytes)} · VRAM ${mb(m.gpuMemoryBytes)} · 端口${ports.join(",") || "—"}`;
+  const cpu = samples.every(p => p.cpuAvailable === false) ? "—" : m.cpuPercent.toFixed(1) + "%";
+  const rss = samples.every(p => p.rssAvailable === false) ? "—" : mb(m.rssBytes);
+  return `PID ${root.sample.pid}${nodes.length > 1 ? " +" + (nodes.length - 1) : ""} ${truncate(root.sample.name)} · CPU ${cpu} · RAM ${rss} · VRAM ${mb(m.gpuMemoryBytes)} · ${en ? "Ports " : "端口"}${ports.join(",") || "—"}`;
 }
 export const title = (n: Node) => clean(n.attribution.sessionTitle || n.attribution.sessionId || "未命名");
-export function row(n: Node, now: number) {
+export function row(n: Node, now: number, en = false) {
   const a = n.attribution;
-  const status =
-    n.orphan === "confirmed" ? "⚠ 确认孤儿" : n.orphan === "suspected" ? "◐ 疑似残存" : "● 运行中";
-  return `${status} · ${truncate(title(n), 30)} ${reason(a.sessionClosedReason)} ${a.sessionClosedAt === null ? "" : elapsed(now - a.sessionClosedAt)}\n${resources(n)}`;
+  const status = closed(n) ? (en ? "⚠ Leftover" : "⚠ 已关闭残留") : en ? "● Running" : "● 运行中";
+  return `${status} · ${a.sessionId ? truncate(title(n), 30) : en ? "Unlinked" : "未关联"} ${reason(a.sessionClosedReason, en)} ${a.sessionClosedAt === null ? "" : elapsed(now - a.sessionClosedAt)}\n${resources(n, en)}`;
 }
-export function detail(root: Node) {
+export function detail(root: Node, en = false) {
   const lines: string[] = [];
-  function visit(node: Node, indent: string) {
+  const stack = [{ node: root, depth: 0 }];
+  while (stack.length) {
+    const { node, depth } = stack.pop()!;
+    const indent = "  ".repeat(Math.min(6, depth));
     const p = node.sample;
     lines.push(
-      `${indent}${p.pid} ${clean(p.name)} · I/O ↓${mb(p.io?.readBytesPerSec ?? null)}/s ↑${mb(p.io?.writeBytesPerSec ?? null)}/s · VRAM ${mb(aggregateMetrics([p]).gpuMemoryBytes)} · 端口${p.ports?.map((x) => x.protocol + ":" + x.port).join(",") || "—"}`,
-      indent + "  " + clean(p.commandLine || node.attribution.command || "—"),
-      indent + "  CWD " + clean(p.cwd || "—"),
+      `${indent}${p.pid} ${clean(p.name)} · PPID ${p.parentPid ?? "—"} · I/O ↓${mb(p.io?.readBytesPerSec ?? null)}/s ↑${mb(p.io?.writeBytesPerSec ?? null)}/s · VRAM ${mb(aggregateMetrics([p]).gpuMemoryBytes)} · ${en ? "Ports " : "端口"}${p.ports?.map((x) => x.protocol + ":" + x.port).join(",") || "—"}`,
     );
-    for (const child of node.children) visit(child, indent + "  ");
+    for (let i = node.children.length - 1; i >= 0; i--) stack.push({ node: node.children[i]!, depth: depth + 1 });
   }
-  visit(root, "");
   return lines.join("\n");
 }
 export type View = {
@@ -94,14 +87,15 @@ export type View = {
   index: number;
   selected?: string;
   message: string;
-  pending?: { request: Extract<KillTreeRequest, { dryRun: false }>; pids: number[]; session: string };
+  pending?: { request: Extract<KillTreeRequest, { dryRun: false }>; pids: number[]; identities: ProcessIdentity[]; session: string };
 };
 export const initial = (): View => ({ all: false, index: 0, message: "" });
 export function select(view: View, list: Node[], index?: number): View {
   const previous = list.findIndex((n) => identity(n) === view.selected);
   const i = Math.max(0, Math.min(list.length - 1, index ?? (previous < 0 ? view.index : previous)));
   const next = { ...view, index: i, selected: list[i] ? identity(list[i]!) : "" };
-  if (next.selected !== view.selected && next.pending) {
+  if (next.pending && (next.selected !== view.selected || !list[i] ||
+      !matchesPlan(list[i]!, { candidates: next.pending.pids, identities: next.pending.identities }))) {
     delete next.pending;
     next.message = "目标已变化，已取消";
   }
@@ -131,7 +125,7 @@ export function key(
     return { view: select({ ...initial(), all }, all ? roots : roots.filter(closed), 0) };
   }
   const n = list[v.index];
-  if (n && ["x", "enter", "f"].includes(input))
+  if (n?.attribution.sessionId && ["x", "enter", "f"].includes(input))
     return {
       view: { ...v, message: "" },
       request: {
@@ -145,20 +139,26 @@ export function key(
   const delta = ["up", "k"].includes(input) ? -1 : ["down", "j"].includes(input) ? 1 : 0;
   return { view: select(v, list, v.index + delta) };
 }
-export function result(view: View, request: KillTreeRequest, r: KillTreeResult, session: string): View {
+export function result(view: View, request: KillTreeRequest, r: KillTreeResult, session: string, en = false, displayed?: Node): View {
   const v = { ...view };
   delete v.pending;
-  const blocked = r.blocked.map((x) => `PID ${x.pid}: ${x.code}`).join(", ");
+  const blocked = r.blocked.map((x) => `PID ${x.pid}: ${reasons[x.code][en ? 1 : 0]}`).join(", ");
+  if (request.dryRun !== r.dryRun) return { ...v, message: en ? "Unexpected response" : "操作响应不匹配" };
   if (!request.dryRun)
     v.message =
-      [r.killed.length ? "已终止PID " + r.killed.join(", ") : "", blocked].filter(Boolean).join(" · ") ||
-      "未终止任何进程";
-  else if (blocked || !r.confirmationToken || !r.candidates.length) v.message = blocked || "无可终止目标";
+      [r.killed.length ? (en ? "Stopped PID " : "已终止PID ") + r.killed.join(", ") : "", blocked].filter(Boolean).join(" · ") ||
+      (en ? "No processes stopped" : "未终止任何进程");
+  else if (blocked || !r.confirmationToken || !r.candidates.length) v.message = blocked || (en ? "No eligible targets" : "无可终止目标");
+  else if (!displayed || r.killed.length || !r.identities || !matchesPlan(displayed, r) ||
+           displayed.sample.pid !== request.pid || displayed.sample.startedAt !== request.startedAt ||
+           displayed.attribution.sessionId !== request.sessionId || identity(displayed) !== view.selected)
+    v.message = en ? "Tree changed; preview again" : "进程树已变化，请重新预览";
   else
     v.pending = {
       request: { ...request, dryRun: false, confirmationToken: r.confirmationToken },
       session,
-      pids: r.candidates,
+      pids: [...r.candidates],
+      identities: r.identities.map(p => ({ ...p })),
     };
   return v;
 }

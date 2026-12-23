@@ -26,7 +26,7 @@ const normalize = (value: string) => {
 };
 // OpenCode registers hooks/RPC per location. Share collection and ownership
 // across those registrations, but never across processes or network servers.
-const engineKey = Symbol.for("procscope.local.background.v3");
+const engineKey = Symbol.for("procscope.local.background.v4");
 const runtime = globalThis as typeof globalThis & {
   [engineKey]?: { engine: ProcScopeEngine; references: number };
 };
@@ -243,6 +243,7 @@ export async function setup(ctx: Plugin.Context, supplied?: ProcScopeEngine) {
     );
     const rpc = await ctx.rpc.register(RPC_DEFINITION, {
       snapshot: (q) => engine.getLatestSnapshot(q),
+      history: async (q) => engine.chart(q),
       syncTabs: async (q) => engine.syncOpenTabs(q),
       logs: async (q) => engine.logs(q),
       killTree: (q) => engine.killTree(q),

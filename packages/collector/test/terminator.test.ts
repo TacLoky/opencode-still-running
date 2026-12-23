@@ -79,6 +79,7 @@ test("preview is leaf-first and never signals; reject missing, reused or unconfi
   const term = new SafeProcessTerminator({ sample: async () => rows, dispose: async () => {} });
   expect(await term.killTree(target, owners)).toEqual({
     candidates: [900005, 900004, 900003],
+    identities: rows.slice(2).reverse().map(({ pid, startedAt, parentPid }) => ({ pid, startedAt, parentPid })),
     blocked: [],
     dryRun: true,
     killed: [],
@@ -94,6 +95,7 @@ test("preview is leaf-first and never signals; reject missing, reused or unconfi
 });
 test("a protected or mismatched descendant vetoes even a forced execution", async () => {
   for (const [patch, code] of [
+    [{ harness: "opencode" }, "wrong-session"],
     [{ sessionId: "other" }, "wrong-session"],
     [{ confidence: 0.59 }, "weak-attribution"],
     [{ method: "window-heuristic", confidence: 1 }, "weak-attribution"],
@@ -110,4 +112,36 @@ test("a protected or mismatched descendant vetoes even a forced execution", asyn
     expect(result.blocked).toEqual([{ pid: 900005, code }]);
     expect(result.killed).toEqual([]);
   }
+});
+test("permission denial after one leaf reports partial success and spares the parent", async () => {
+  let current = rows;
+  const signals: number[] = [];
+  const term = new SafeProcessTerminator({ sample: async () => current, dispose: async () => {} });
+  Object.assign(term, { signal: async (pid: number) => {
+    signals.push(pid);
+    if (pid !== 900005) throw new Error("EPERM");
+    current = current.filter(r => r.pid !== pid);
+  } });
+  const result = await term.killTree(
+    { ...target, dryRun: false, confirmationToken: "test", force: true }, owners, true,
+    new Map(rows.slice(2).map(p => [identity(p), p.parentPid])),
+  );
+  expect(signals).toEqual([900005, 900004]);
+  expect(result.killed).toEqual([900005]);
+  expect(result.blocked).toEqual([{ pid: 900004, code: "permission-denied" }]);
+});
+
+test("a new sibling after planning cancels the entire preview before the first signal", async () => {
+  let calls = 0, signals = 0;
+  const term = new SafeProcessTerminator({
+    sample: async () => calls++ ? [...rows, row(900006, 900003)] : rows,
+    dispose: async () => {},
+  });
+  Object.assign(term, { signal: async () => { signals++; } });
+  const result = await term.killTree(
+    { ...target, dryRun: false, confirmationToken: "test", force: true }, owners, true,
+    new Map(rows.slice(2).map(p => [identity(p), p.parentPid])),
+  );
+  expect(signals).toBe(0);
+  expect(result.blocked).toEqual([{ pid: 900006, code: "weak-attribution" }]);
 });

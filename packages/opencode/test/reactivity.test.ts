@@ -19,6 +19,7 @@ test("native sidebar, modal lifecycle, keymap and polling cleanup", async () => 
   const node = {
     sample: {
       pid: 333,
+      parentPid: null,
       startedAt: 1,
       name: "worker",
       commandLine: "shell test",
@@ -29,6 +30,9 @@ test("native sidebar, modal lifecycle, keymap and polling cleanup", async () => 
       io: null,
     },
     attribution: {
+      harness: "opencode",
+      method: "pid-lineage",
+      confidence: 1,
       sessionId: "s",
       sessionTitle: "Build",
       sessionClosedAt: 1,
@@ -37,6 +41,7 @@ test("native sidebar, modal lifecycle, keymap and polling cleanup", async () => 
     children: [],
     orphan: "confirmed",
   };
+  let withChild = false, childStart = 2, childParent = 333;
   const ctx = {
     theme: {},
     storage: {
@@ -61,16 +66,24 @@ test("native sidebar, modal lifecycle, keymap and polling cleanup", async () => 
           syncedTabs = input;
           signal = o.signal;
         },
-        snapshot: async () => ({ roots: [node] }),
+        snapshot: async () => ({ roots: [withChild ? { ...node, children: [{
+          ...node, sample: { ...node.sample, pid: 335, startedAt: 2, parentPid: 333 }, orphan: "active",
+        }] } : node, {
+          ...node, sample: { ...node.sample, pid: 334, name: "anonymous" },
+          attribution: { sessionId: null, sessionClosedAt: null, sessionClosedReason: null },
+        }] }),
         logs: async () => ({ lines: [{ text: "recent log" }] }),
         killTree: async (q: any) => {
           kills.push(q);
           return {
             dryRun: q.dryRun,
-            candidates: [333],
+            candidates: withChild ? [335, 333] : [333],
             killed: q.dryRun ? [] : [333],
             blocked: [],
-            confirmationToken: "preview",
+            ...(q.dryRun && { confirmationToken: "preview", identities: [
+              ...(withChild ? [{ pid: 335, startedAt: childStart, parentPid: childParent }] : []),
+              { pid: 333, startedAt: 1, parentPid: null },
+            ] }),
           };
         },
       }),
@@ -107,11 +120,12 @@ test("native sidebar, modal lifecycle, keymap and polling cleanup", async () => 
   try {
     await sidebar.renderOnce();
     expect(syncCalls).toBe(1);
-    expect(syncedTabs).toMatchObject({ tabsEnabled: false, activeSessionId: "s" });
+    expect(syncedTabs).toMatchObject({ tabsEnabled: false, activeSessionId: "s", sequence: 1 });
     expect(sidebar.captureCharFrame()).toContain("后台进程");
     // A default-mode layer disappears when OpenCode opens the slash picker.
     expect(layers[0].mode).toBe("global");
-    expect(layers[0].commands[0].slash).toEqual({ name: "orphans", aliases: ["procscope"] });
+    expect(layers[0].commands[0].slash).toEqual({ name: "stillrunning", aliases: ["procscope"] });
+    expect(layers[0].commands[1].slash).toEqual({ name: "orphans" });
     layers[0].commands[0].run();
     const modal = await testRender(() => dialog(), { width: 100, height: 25 });
     try {
@@ -122,7 +136,19 @@ test("native sidebar, modal lifecycle, keymap and polling cleanup", async () => 
       const press = (k: string) => layers[1].commands.find((c: any) => c.bind === k).run();
       const frame = modal.captureCharFrame();
       expect(frame).toContain("Build");
-      expect(frame).toContain("shell test");
+      expect(frame).toContain("worker");
+      expect(frame).toContain("anonymous");
+      await press("down");
+      await press("x");
+      expect(kills).toHaveLength(0);
+      await press("l");
+      await modal.renderOnce();
+      expect(modal.captureCharFrame()).toContain("Unlinked");
+      await press("l");
+      await press("1");
+      await modal.renderOnce();
+      expect(modal.captureCharFrame()).not.toContain("anonymous");
+      expect(frame).not.toContain("shell test");
       expect(frame).toContain("recent log");
       await press("return");
       await modal.renderOnce();
@@ -140,6 +166,28 @@ test("native sidebar, modal lifecycle, keymap and polling cleanup", async () => 
         confirmationToken: "preview",
       });
       expect(notices.length).toBe(1);
+      withChild = true;
+      const refresh = layers[0].commands.find((c: any) => c.id === "procscope.refresh").run;
+      await new Promise<void>(done => setImmediate(done));
+      await refresh();
+      for (const [start, parent] of [[3, 333], [2, 334]] as const) {
+        childStart = start;
+        childParent = parent;
+        await press("x");
+        await modal.renderOnce();
+        expect(modal.captureCharFrame()).not.toContain("y/Enter");
+        await press("y");
+      }
+      expect(kills.slice(3).map(k => k.dryRun)).toEqual([true, true]);
+      childParent = 333;
+      await press("x");
+      await modal.renderOnce();
+      expect(modal.captureCharFrame()).toContain("y/Enter");
+      withChild = false;
+      await new Promise<void>(done => setImmediate(done));
+      await refresh();
+      await press("y");
+      expect(kills.slice(3).every(k => k.dryRun)).toBe(true);
       await press("escape");
       expect(layers[1].enabled()).toBe(false);
     } finally {

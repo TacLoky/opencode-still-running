@@ -12,7 +12,7 @@ import {
 import { bootstrap, worker } from "./worker.js";
 
 type Row = Counters &
-  Pick<RawProcessRecord, "name" | "parentPid" | "rssBytes" | "commandLine" | "ports" | "ptyHost">;
+  Pick<RawProcessRecord, "name" | "parentPid" | "rssBytes" | "rssAvailable" | "commandLine" | "ports" | "ptyHost">;
 export function parseWindows(line: string, previous = new Map<number, Counters>()) {
   const { rows, complete, cores } = JSON.parse(line) as { rows: Row[]; complete: boolean; cores: number };
   const records = rows.map(({ cpuMs, read, write, ...p }) => ({

@@ -51,11 +51,13 @@ export class NvidiaSmiProvider implements GpuProvider {
   private pending?: Promise<Map<number, GpuProcessMetric[]>>;
   private abort = new AbortController();
   available = false;
+  sampledAt = 0;
   constructor(private ttlMs = 3000) {}
   private run(...args: string[]) {
     return output("nvidia-smi", args, this.abort.signal).catch(() => null);
   }
   private async refresh() {
+    this.sampledAt = Date.now();
     const format = "--format=csv,noheader,nounits";
     const devices = new Map<string, string>();
     const listing = await this.run("--query-gpu=index,uuid", format);

@@ -10,9 +10,10 @@
     "node": ">=20"
   },
   "scripts": {
+    "build:stage": "bun scripts/stage.ts",
     "release:zip": "bun scripts/pack.ts",
-    "bench": "bun scripts/benchmark.ts",
-    "test": "bun test",
+    "bench": "bun --tsconfig-override=./tsconfig.json scripts/benchmark.ts",
+    "test": "bun test --tsconfig-override=./tsconfig.json",
     "typecheck": "tsc -p tsconfig.json --noEmit && tsc -p packages/opencode/gui",
     "build": "tsc -b --force packages/protocol packages/collector packages/core packages/opencode && bun run --cwd packages/opencode build:gui",
     "lint": "tsc -p tsconfig.json --noEmit --noUnusedLocals --noUnusedParameters && tsc -p packages/opencode/gui --noUnusedLocals --noUnusedParameters"
@@ -25,5 +26,5 @@
     "fflate": "0.8.2",
     "typescript": "~5.9.3"
   },
-  "version": "0.1.0"
+  "version": "0.1.1"
 }

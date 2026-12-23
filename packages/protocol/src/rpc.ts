@@ -1,4 +1,5 @@
 import { GUARDRAILS } from "./control.js";
+import type { ChartQuery, ChartResponse } from "./metrics.js";
 import type { SyncTabsRequest, SyncTabsResponse } from "./control.js";
 import type { KillTreeRequest, KillTreeResult, LogQuery, LogResponse, SnapshotFilter } from "./control.js";
 import { HARNESS_IDS, LOG_STREAMS } from "./harness.js";
@@ -6,9 +7,10 @@ import { ATTRIBUTION_METHODS, ORPHAN_STATES } from "./tree.js";
 import type { AttributedProcessNode, OrphanAlert, ProcScopeSnapshot } from "./tree.js";
 
 export const RPC_ID = "procscope";
-export const RPC_METHODS = ["snapshot", "syncTabs", "logs", "killTree"] as const;
+export const RPC_METHODS = ["snapshot", "syncTabs", "logs", "killTree", "history"] as const;
 export type RpcMethod = (typeof RPC_METHODS)[number];
 export interface RpcContract {
+  history: [ChartQuery, ChartResponse];
   syncTabs: [SyncTabsRequest, SyncTabsResponse];
   snapshot: [SnapshotFilter, ProcScopeSnapshot];
   logs: [LogQuery, LogResponse];
@@ -99,7 +101,7 @@ const sample = object(
     ),
     ports: nullable(array(object({ protocol: oneOf(["tcp", "udp"]), address: id, port }))),
   },
-  { commandLine: nullable(string), cwd: nullable(string) },
+  { commandLine: nullable(string), cwd: nullable(string), cpuAvailable: bool, rssAvailable: bool },
 );
 const attribution = object({
   agentId: nullable(id),
@@ -140,6 +142,7 @@ const alert = object({
   reason: id,
 });
 const target = { pid, startedAt: count, sessionId: id };
+const processIdentity = object({ pid, startedAt: count, parentPid: nullable(count) });
 const preview = object({ ...target, dryRun: (x) => x === true }, { force: bool });
 const execute = object({ ...target, dryRun: (x) => x === false, confirmationToken: id }, { force: bool });
 const totals = {
@@ -169,12 +172,15 @@ export const RPC_DEFINITION = {
       ),
     },
     syncTabs: {
-      input: schema<SyncTabsRequest>(
-        object(
+      input: schema<SyncTabsRequest>((x) => {
+        if (!object(
           { openSessionIds: array(id), tabsEnabled: bool },
           {
             activeSessionId: nullable(id),
             closedSessionIds: array(id),
+            observer: (v) => typeof v === "string" && id(v) && v.length <= 128,
+            sequence: pid,
+            draftVisible: bool,
             sessionTitles: (x) =>
               !!x &&
               typeof x === "object" &&
@@ -182,8 +188,10 @@ export const RPC_DEFINITION = {
               (Object.getPrototypeOf(x) === Object.prototype || Object.getPrototypeOf(x) === null) &&
               Object.entries(x).every(([key, v]) => id(key) && string(v)),
           },
-        ),
-      ),
+        )(x)) return false;
+        const q = x as SyncTabsRequest;
+        return (q.observer === undefined) === (q.sequence === undefined);
+      }),
       output: schema<SyncTabsResponse>(object({ closedSessionCount: count, confirmedOrphanCount: count })),
     },
     logs: {
@@ -207,17 +215,35 @@ export const RPC_DEFINITION = {
     },
     killTree: {
       input: schema<KillTreeRequest>((x) => preview(x) || execute(x)),
-      output: schema<KillTreeResult>(
-        object(
+      output: schema<KillTreeResult>((x) => {
+        if (!object(
           {
             dryRun: bool,
             candidates: array(pid),
             killed: array(pid),
             blocked: array(object({ pid, code: oneOf(GUARDRAILS) })),
           },
-          { confirmationToken: nullable(id) },
-        ),
-      ),
+          { confirmationToken: nullable(id), identities: array(processIdentity) },
+        )(x)) return false;
+        const r = x as KillTreeResult;
+        return !r.confirmationToken || (r.dryRun && !r.blocked.length && !r.killed.length &&
+          !!r.identities?.length && r.identities.length === r.candidates.length &&
+          new Set(r.candidates).size === r.candidates.length &&
+          r.identities.every((p, i) => p.pid === r.candidates[i]));
+      }),
+    },
+    history: {
+      input: schema<ChartQuery>(object(
+        { minutes: (x) => x === 1 || x === 5 || x === 15 },
+        { tree: object({ pid, startedAt: count }) },
+      )),
+      output: schema<ChartResponse>(object({
+        until: count,
+        points: array(object({
+          timestamp: count, cpu: nullable(amount), rss: nullable(count), gpu: nullable(amount),
+          vram: nullable(count), read: nullable(amount), write: nullable(amount),
+        })),
+      })),
     },
   } satisfies Methods,
   events: { orphan: { schema: schema<{ [K in keyof OrphanAlert]: OrphanAlert[K] }>(alert) } },

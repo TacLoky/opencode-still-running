@@ -3,7 +3,9 @@ import {
   type AttributedProcessNode as Node,
   type RpcMethod,
   type RpcRequest,
+  type ChartResponse,
 } from "@procscope/protocol";
+import { english, plots } from "../src/presentation.js";
 import { identity, initial, result, title, trees, type View as Review } from "../src/overlay-state.js";
 import {
   confirm,
@@ -34,6 +36,11 @@ module.exports = plugin.defineWindow((ctx) => {
   const dialogs = ctx.GetService("Dialog");
   const layout = ctx.GetService("Layout");
   const app = ctx.GetService("App");
+  const i18n = ctx.GetService("I18n");
+  const locale = i18n?.Locale();
+  let en = english(locale?.tag || locale?.id);
+  const t = (zh: string, eng: string) => en ? eng : zh;
+  const observer = `desktop:${Date.now()}:${Math.random()}`;
   const id = "processes";
   let visible = true,
     polling = false,
@@ -63,50 +70,95 @@ module.exports = plugin.defineWindow((ctx) => {
   function rpc<M extends RpcMethod>(method: M, input: RpcRequest<M>) {
     return response(
       method,
-      server.RpcAsync<unknown>(RPC_ID, method, input, { server: "local", timeout: 10 }),
+      server.RpcAsync<unknown>(RPC_ID, method, input, { server: "local", timeout: 10 }), en,
     );
   }
   // This is optional metadata, independent from the sampling path. Never infer
   // a close from a window's initial state, a focus switch or a transient gap.
-  let syncing = false;
+  let sequence = 0, changes = 0, inFlight = "";
   async function sync(epoch: number) {
-    if (syncing) return;
-    syncing = true;
+    const event = changes;
+    let ticket = 0;
     try {
-      const live = tabs.List().filter((t) => t.server === "local");
+      const live = tabs.List().filter((t) => t.server === "local").map(t => ({ ...t }));
       const open = sessions
         .Open()
         .filter((s) => s.serverId === "local")
         .map((s) => s.id);
-      const next = tabState(live, "local");
-      // Old servers reject this field instead of treating a partial inventory
-      // from a newly opened window as proof that other sessions have closed.
-      next.closedSessionIds = [];
-      const lost = removed(previous, live, open);
-      if (candidate && candidate === lost && !tabChanged) {
-        next.closedSessionIds = [candidate];
-      } else if (lost && tabChanged) {
-        candidate = lost;
-        tabChanged = false;
+      const routed = sessions.Routed();
+      const active = routed?.serverId === "local" ? routed.id : undefined;
+      const next = tabState(live, "local", active);
+      // Tabs.Changed can arrive before the routing and session inventories.
+      // Keep the last acknowledged baseline through arbitrarily many partial
+      // reads. Retry at normal poll cadence, never on a tight timer.
+      const lag = !live.length || live.some(t => !t.sessionId && t.kind !== "draft") ||
+        open.some(id => !next.openSessionIds.includes(id)) ||
+        next.openSessionIds.some(id => !open.includes(id)) ||
+        (active && !next.openSessionIds.includes(active));
+      if (lag) {
+        candidate = "";
         return;
       }
-      candidate = "";
-      tabChanged = false;
+      next.observer = observer;
+      next.draftVisible = live.some(t => t.kind === "draft");
+      const lost = tabChanged ? removed(previous, live, open) : undefined;
+      const proof = JSON.stringify([lost, live.map(t => [t.id, t.sessionId])]);
+      if (lost && candidate !== proof) {
+        candidate = proof;
+        return;
+      }
+      next.closedSessionIds = lost ?? [];
       const stamp = JSON.stringify(next);
-      if (stamp !== synced) await rpc("syncTabs", next);
-      if (epoch === network) {
+      // Do not keep superseding a slow request with identical polls. Only
+      // the most recently dispatched state is eligible for this shortcut.
+      if (stamp === inFlight) return;
+      if (stamp !== synced) {
+        // Invalidate dedup before dispatch: A → B in flight → A must send
+        // a newer A even if B times out or its acknowledgement arrives last.
+        synced = "";
+        inFlight = stamp;
+        next.sequence = ticket = ++sequence;
+        await rpc("syncTabs", next);
+        if (ticket !== sequence || epoch !== network) return;
         synced = stamp;
-        previous = live;
+      }
+      previous = live;
+      if (event === changes) {
+        candidate = "";
+        tabChanged = false;
       }
     } catch {
-      previous = [];
+      if (epoch !== network || (ticket && ticket !== sequence)) return;
       candidate = "";
       synced = "";
     } finally {
-      syncing = false;
+      if (ticket && ticket === sequence && epoch === network) inFlight = "";
     }
   }
+  let chart = false, minutes: 1 | 5 | 15 = 5, serial = 0;
+  let data: ChartResponse | null | undefined;
+  async function history() {
+    if (!opened || !chart || !roots || review || busy) return;
+    const ticket = ++serial;
+    const sample = inspecting ? current()?.sample : undefined;
+    if (inspecting && !sample) return;
+    try {
+      const reply = await rpc("history", {
+        minutes, ...(sample && { tree: { pid: sample.pid, startedAt: sample.startedAt } }),
+      });
+      if (ticket === serial) data = reply;
+    } catch {
+      if (ticket === serial) data = null;
+    }
+    if (ticket === serial && opened) dialog.Refresh();
+  }
+  function clearChart() {
+    serial++;
+    data = undefined;
+    chart = false;
+  }
   function reset() {
+    clearChart();
     generation++;
     busy = false;
     review = undefined;
@@ -126,7 +178,7 @@ module.exports = plugin.defineWindow((ctx) => {
     polling = true;
     const epoch = network;
     try {
-      if (!local()) throw new Error("未连接本机OpenCode服务");
+      if (!local()) throw new Error(t("未连接本机OpenCode服务", "Not connected to local OpenCode"));
       void sync(epoch);
       const snapshot = await rpc("snapshot", { harness: "opencode" });
       if (epoch !== network || !local()) return;
@@ -135,13 +187,14 @@ module.exports = plugin.defineWindow((ctx) => {
       const target = current();
       if (selected && (!target || (review && (restriction(target) || shape(target) !== reviewedShape)))) {
         reset();
-        message = "目标已变化，已取消";
+        message = t("目标已变化，已取消", "Target changed; cancelled");
       }
+      void history();
     } catch (e) {
       if (epoch !== network) return;
       roots = undefined;
       reset();
-      error = e instanceof Error ? e.message : "读取失败";
+      error = e instanceof Error ? e.message : t("读取失败", "Read failed");
     } finally {
       polling = false;
       refresh();
@@ -157,7 +210,7 @@ module.exports = plugin.defineWindow((ctx) => {
   function current() {
     return list().find((r) => identity(r.node) === selected)?.node;
   }
-  async function terminate(target: string, force: boolean, pending?: Review) {
+  async function terminate(target: string, displayed: Node, force: boolean, pending?: Review) {
     const node = current();
     if (
       !opened ||
@@ -171,7 +224,7 @@ module.exports = plugin.defineWindow((ctx) => {
     )
       return;
     const before = shape(node);
-    if (pending && before !== reviewedShape) return;
+    if (before !== shape(displayed) || (pending && before !== reviewedShape)) return;
     const req = pending ? confirm(pending, node) : preview(node, force);
     if (!req) return;
     const epoch = ++generation;
@@ -182,40 +235,20 @@ module.exports = plugin.defineWindow((ctx) => {
     try {
       const reply = await rpc("killTree", req);
       if (generation !== epoch || !local()) return;
-      if (reply.dryRun !== req.dryRun) throw new Error("操作响应不匹配，请刷新核对");
-      const next = req.dryRun ? reviewed(node, force, reply) : result(initial(), req, reply, title(node));
+      if (reply.dryRun !== req.dryRun) throw new Error(t("操作响应不匹配，请刷新核对", "Unexpected response; refresh"));
+      const next = req.dryRun ? reviewed(node, force, reply, en) : result(initial(), req, reply, title(node), en);
       if (next.pending) {
         const now = current();
-        const affected = entries([node]);
-        if (
-          !now ||
-          shape(now) !== before ||
-          restriction(now) ||
-          reply.candidates.length !== affected.length ||
-          !affected.every((r) => reply.candidates.includes(r.node.sample.pid))
-        ) {
-          message = "进程树已变化，请重新预览";
+        if (!now || shape(now) !== before || !confirm(next, now)) {
+          message = t("进程树已变化，请重新预览", "Tree changed; preview again");
           return;
         }
         review = next;
         reviewedShape = before;
       }
       message = next.message;
-      if (reply.blocked.length) {
-        const reasons = {
-          "not-found": "目标已退出",
-          "pid-reused": "PID已复用",
-          protected: "受保护的进程",
-          "wrong-session": "属于其他对话",
-          "weak-attribution": "无法可靠验证归属",
-          "confirmation-required": "预览已失效，请重新确认",
-          "permission-denied": "权限不足或进程未退出",
-        };
-        message = reply.blocked.map((b) => `PID${b.pid}：${reasons[b.code]}`).join("；");
-        if (reply.killed.length) message += `；已终止PID${reply.killed.join("、")}`;
-      }
     } catch (e) {
-      if (epoch === generation) message = e instanceof Error ? e.message : "操作失败，请刷新";
+      if (epoch === generation) message = e instanceof Error ? e.message : t("操作失败，请刷新", "Operation failed; refresh");
     } finally {
       if (epoch === generation) {
         busy = false;
@@ -242,14 +275,14 @@ module.exports = plugin.defineWindow((ctx) => {
     id: "monitor",
     at: "sidebar.footer",
     render(view) {
-      const stats = roots && summary(roots);
+      const stats = roots && summary(roots, en);
       const manage = () => open("all");
       return ui.col(
         { w: "full", gap: 6, pad: 7, radius: 7, fill: "surface-1", border: "border-weak", borderWidth: 1 },
         [
           ui.row({ w: "full", align: "center", gap: 5 }, [
             ui.frame({ grow: 1, shrink: true, minW: 0, cursor: "pointer", onPress: view.Handler(manage) }, [
-              ui.text("OpenCode后台", {
+              ui.text("Still Running?", {
                 key: "procscope-footer-title",
                 color: "text-strong",
                 size: 14,
@@ -262,7 +295,7 @@ module.exports = plugin.defineWindow((ctx) => {
                 {
                   key: "procscope-job-count",
                   role: "status",
-                  label: `${stats.total}个后台进程`,
+                  label: t(`${stats.total}个后台进程`, `${stats.total} background processes`),
                   fill: "surface-2",
                   px: 6,
                   py: 2,
@@ -279,14 +312,15 @@ module.exports = plugin.defineWindow((ctx) => {
                   }),
                 ],
               ),
-            button(view, "管理", manage, "outline", "procscope-manage"),
+            button(view, t("管理", "Manage"), manage, "outline", "procscope-manage"),
           ]),
+          ui.text(t("后台进程监控", "Background process monitor"), { size: 12, wrap: true, color: "text-base" }),
           stats
             ? ui.row({ w: "full", gap: 8, cursor: "pointer", onPress: view.Handler(manage) }, [
                 field("CPU", stats.cpu, "procscope-cpu", true),
-                field("内存", stats.rss, "procscope-memory", true),
+                field(t("内存", "RSS"), stats.rss, "procscope-memory", true),
               ])
-            : ui.text(error || "正在读取…", {
+            : ui.text(error || t("正在读取…", "Loading…"), {
                 size: 12,
                 color: error ? "status-warning" : "text-weak",
                 wrap: true,
@@ -298,7 +332,7 @@ module.exports = plugin.defineWindow((ctx) => {
   });
   const dialog = ctx.AddDialog({
     id,
-    title: "Still Running? · 后台进程管理",
+    title: "Still Running?",
     // v2.6.6 dialog.rs: min(880, windowW-32) × min(680, windowH-96).
     // overlays.rs gives fixed sizes no outer scroller. Own the overflow here.
     size: "x-large",
@@ -314,6 +348,37 @@ module.exports = plugin.defineWindow((ctx) => {
       // At the host's 768pt breakpoint an x-large card is at least 736pt
       // wide. Below that, stack metrics instead of squeezing the process name.
       const narrow = layout.Narrow();
+      const tools = () => ui.row({ gap: 6, wrap: true }, [
+        button(view, t("English", "中文"), () => {
+          en = !en;
+          message = error = "";
+          refresh();
+          void poll();
+        }),
+        !!roots && button(view, chart ? t("收起曲线", "Hide charts") :
+          inspecting ? t("进程树曲线", "Tree history") : t("全局曲线", "Global history"), () => {
+          if (chart) clearChart();
+          else { chart = true; void history(); }
+          dialog.Refresh();
+        }),
+      ]);
+      const graph = () => ui.col({ w: "full", gap: 4, shrink: false }, [
+        ui.row({ gap: 6, wrap: true }, [
+          ui.text(inspecting ? t("选中进程及后代", "Selected subtree") : t("全部后台", "All processes"), { size: 15 }),
+          ...([1, 5, 15] as const).map(m => button(view, `${m}${t("分钟", " min")}`, () => {
+            minutes = m;
+            data = undefined;
+            void history();
+            dialog.Refresh();
+          }, minutes === m ? "primary" : "outline")),
+        ]),
+        ui.text(t(`最近${minutes}分钟 → 现在 · 每格峰值，右侧为最大值 · 仅计已采集值，· 表示缺测`,
+          `Last ${minutes} min → now · bucket peaks, max at right · observed values only; · = gap`),
+          { size: 13, wrap: true }),
+        ...(data ? plots(data, minutes, narrow ? 12 : 30, en) :
+          [data === null ? t("历史不可用", "History unavailable") : t("正在读取…", "Loading…")])
+          .map(text => ui.text(text, { size: 15, tabular: true, wrap: true })),
+      ]);
       const mode = pending?.pending ? "preview" : inspecting ? "details" : `list-${filter}-${page}`;
       const frame = (children: (UiNode | false | undefined)[]) =>
         ui.frame(
@@ -328,80 +393,87 @@ module.exports = plugin.defineWindow((ctx) => {
           },
           [
             ui.col({ gap: 8, w: "full", shrink: false, pad: narrow ? 12 : 16 }, [
-              ui.text("Still Running? · 后台进程管理", {
-                key: "procscope-manager-title",
-                role: "heading",
-                size: 20,
-                weight: "semibold",
-                color: "text-strong",
-              }),
+              ui.row({ w: "full", gap: 8, align: "center", justify: "between", wrap: true }, [
+                ui.text(t("Still Running? · 后台进程管理", "Still Running? · Background processes"), {
+                  key: "procscope-manager-title",
+                  role: "heading",
+                  size: 20,
+                  weight: "semibold",
+                  color: "text-strong",
+                  wrap: true,
+                }),
+                !busy && !pending && tools(),
+              ]),
+              !busy && !pending && chart && graph(),
               ...children,
             ]),
           ],
         );
       if (!roots)
         return frame([
-          ui.text(error || "正在读取本机后台进程…", {
+          ui.text(error || t("正在读取本机后台进程…", "Loading local processes…"), {
             color: error ? "status-warning" : "text-weak",
             wrap: true,
           }),
-          !!error && button(view, "重试", poll),
+          !!error && button(view, t("重试", "Retry"), poll),
         ]);
-      const stats = summary(roots);
+      const stats = summary(roots, en);
       if (pending?.pending && node) {
         const { request, session, pids } = pending.pending;
         return frame([
-          ui.text(`确认${request.force ? "强制结束" : "正常终止"}${safe(node.sample.name)}及子进程？`, {
+          ui.text(en ? `${request.force ? "Force stop" : "Stop"} ${safe(node.sample.name)} and descendants?` : `确认${request.force ? "强制结束" : "正常终止"}${safe(node.sample.name)}及子进程？`, {
             weight: "semibold",
             size: 18,
             wrap: true,
           }),
           ui.row({ gap: 12, wrap: true }, [
-            field("目标PID", String(request.pid), "target"),
-            field("涉及进程", String(pids.length), "affected"),
+            field(t("目标PID", "Target PID"), String(request.pid), "target"),
+            field(t("涉及进程", "Processes"), String(pids.length), "affected"),
           ]),
-          ui.text(`对话：${safe(session)}`, { wrap: true, size: 15, color: "text-base" }),
+          ui.text(t("对话：", "Session: ") + safe(session), { wrap: true, size: 15, color: "text-base" }),
           ui.text(
-            request.force ? "立即强制结束，未保存的数据可能丢失。" : "宽限期后仍未退出的进程会被强制结束。",
+            request.force ? t("立即强制结束，未保存的数据可能丢失。", "Force stop immediately. Unsaved data may be lost.") : t("宽限期后仍未退出的进程会被强制结束。", "Survivors will be force-stopped after the grace period."),
             { color: "status-warning", size: 15, wrap: true },
           ),
           ui.row({ gap: 8, wrap: true }, [
-            button(view, "取消", () => {
+            button(view, t("取消", "Cancel"), () => {
               review = undefined;
               dialog.Refresh();
             }),
-            button(view, "确认执行", () => terminate(target, !!request.force, pending), "danger"),
+            button(view, t("确认执行", "Confirm stop"), () => terminate(target, node, !!request.force, pending), "danger"),
           ]),
-          ui.text("执行顺序（PID）", { size: 15, weight: "semibold", color: "text-base" }),
+          ui.text(t("执行顺序（PID）", "Stop order (PID)"), { size: 15, weight: "semibold", color: "text-base" }),
           ui.text(pids.join(" → "), { w: "full", size: 16, tabular: true, wrap: true, selectable: true }),
         ]);
       }
-      if (busy) return frame([ui.text("正在处理，请稍候…")]);
+      if (busy) return frame([ui.text(t("正在处理，请稍候…", "Working…"))]);
       const limit = narrow ? 16 : pageSize;
       const pages = Math.max(1, Math.ceil(items.length / limit));
       page = Math.min(page, pages - 1);
       if (inspecting && node) {
-        const block = restriction(node);
+        const block = restriction(node, en);
         return frame([
           ui.row({ gap: 8, wrap: true }, [
-            button(view, "返回列表", () => {
+            button(view, t("返回列表", "Back"), () => {
+              clearChart();
               inspecting = false;
               const index = items.findIndex((r) => identity(r.node) === selected);
               if (index >= 0) page = Math.floor(index / limit);
               dialog.Refresh();
             }),
-            button(view, "刷新", poll),
+            button(view, t("刷新", "Refresh"), poll),
           ]),
           !!message && ui.text(message, { wrap: true, size: 15 }),
           details(
             node,
             narrow,
             block
-              ? warning(`仅查看：${block}`)
+              ? warning(t("仅查看：", "Read only: ") + block)
               : ui.row({ gap: 8, wrap: true }, [
-                  button(view, "正常终止…", () => terminate(target, false)),
-                  button(view, "强制结束…", () => terminate(target, true), "danger"),
+                  button(view, t("正常终止…", "Stop…"), () => terminate(target, node, false)),
+                  button(view, t("强制结束…", "Force stop…"), () => terminate(target, node, true), "danger"),
                 ]),
+            en,
           ),
         ]);
       }
@@ -414,30 +486,31 @@ module.exports = plugin.defineWindow((ctx) => {
         button(view, label, () => change(value), filter === value ? "primary" : "outline");
       return frame([
         ui.row({ w: "full", fill: "surface-1", radius: 7, px: 12, py: 7, gap: 10, wrap: narrow }, [
-          field("进程", String(stats.total), "summary-total"),
-          !narrow && field("进程树", String(stats.trees), "summary-trees"),
+          field(t("进程", "Processes"), String(stats.total), "summary-total"),
+          field(t("进程树", "Trees"), String(stats.trees), "summary-trees"),
           field("CPU", stats.cpu, "summary-cpu"),
-          field("内存", stats.rss, "summary-memory"),
+          field(t("内存", "RSS"), stats.rss, "summary-memory"),
         ]),
         !!stats.warning && warning(stats.warning),
         ui.row({ gap: 8, wrap: true, align: "center" }, [
-          tab(`全部后台(${stats.total})`, "all"),
-          tab(`已关闭残留(${stats.count})`, "closed"),
-          tab(`未关联(${stats.unknown})`, "unknown"),
-          button(view, "刷新", poll),
-          !!items.length && ui.text("点击进程查看详情", { size: 14, color: "text-base" }),
+          tab(`${t("全部后台", "All")}(${stats.total})`, "all"),
+          tab(`${t("已关闭残留", "Leftovers")}(${stats.count})`, "closed"),
+          tab(`${t("未关联", "Unlinked")}(${stats.unknown})`, "unknown"),
+          button(view, t("刷新", "Refresh"), poll),
+          !!items.length && ui.text(t("点击进程查看详情", "Select a process for details"), { size: 14, color: "text-base" }),
         ]),
         !!message && ui.text(message, { wrap: true }),
         !items.length &&
-          ui.text(filter === "all" ? "未发现后台进程" : "此分类暂无进程", { color: "text-weak", py: 8 }),
+          ui.text(filter === "all" ? t("未发现后台进程", "No background processes") : t("此分类暂无进程", "No matches"), { color: "text-weak", py: 8 }),
         !!items.length &&
           ui.col({ w: "full", gap: 2, shrink: false }, [
-            header(narrow),
+            header(narrow, en),
             ...items.slice(page * limit, (page + 1) * limit).map((entry) => {
               const n = entry.node,
                 key = identity(n);
               const choose = () => {
                 if (busy || review) return;
+                clearChart();
                 selected = key;
                 inspecting = true;
                 message = "";
@@ -457,35 +530,37 @@ module.exports = plugin.defineWindow((ctx) => {
                 choose,
                 filter === "all" && n.children.length ? toggle : undefined,
                 folded.has(key),
+                en,
               );
             }),
           ]),
         pages > 1 &&
           ui.row({ gap: 8, wrap: true, align: "center" }, [
-            page > 0 && button(view, "上一页", () => go(page - 1)),
-            ui.text(`${page + 1}/${pages}页`, { size: 15, tabular: true }),
-            page + 1 < pages && button(view, "下一页", () => go(page + 1)),
+            page > 0 && button(view, t("上一页", "Previous"), () => go(page - 1)),
+            ui.text(`${page + 1}/${pages}${t("页", "")}`, { size: 15, tabular: true }),
+            page + 1 < pages && button(view, t("下一页", "Next"), () => go(page + 1)),
           ]),
       ]);
     },
   });
   ctx.AddCommand({
     id: "orphans",
-    title: "Still Running? · 已关闭残留",
+    title: t("Still Running? · 已关闭残留", "Still Running? · Leftovers"),
     slash: { name: "orphans" },
     run: () => open("closed"),
   });
-  ctx.AddCommand({
-    id: "procscope",
-    title: "Still Running? · 全部后台",
-    slash: { name: "procscope" },
+  for (const name of ["stillrunning", "procscope"]) ctx.AddCommand({
+    id: name,
+    title: t("Still Running? · 全部后台", "Still Running? · All processes"),
+    slash: { name },
     run: () => open("all"),
   });
   function invalidate() {
     network++;
     reset();
     previous = [];
-    candidate = synced = "";
+    tabChanged = false;
+    candidate = synced = inFlight = "";
     roots = undefined;
     error = "";
     refresh();
@@ -498,8 +573,16 @@ module.exports = plugin.defineWindow((ctx) => {
     invalidate();
   });
   server.Connected.Connect(invalidate);
+  i18n?.Changed?.Connect(language => {
+    en = english(language.tag || language.id);
+    error = message = "";
+    refresh();
+    void poll();
+  });
   tabs.Changed.Connect(() => {
     tabChanged = true;
+    changes++;
+    candidate = "";
     void poll();
   });
   app.VisibilityChanged.Connect((shown) => {
