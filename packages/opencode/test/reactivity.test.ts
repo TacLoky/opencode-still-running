@@ -3,6 +3,25 @@ import { testRender } from "@opentui/solid";
 import * as host from "solid-js";
 import { createSignal, reactiveText, setup } from "../src/tui.js";
 
+// setup reads the locale synchronously. Restore it before any asynchronous rendering.
+function setupWithLocale(ctx: Parameters<typeof setup>[0], lcAll?: string, lang?: string) {
+  const { LC_ALL, LC_MESSAGES, LANG } = process.env;
+  const set = (key: string, value?: string) => {
+    if (value === undefined) delete process.env[key];
+    else process.env[key] = value;
+  };
+  try {
+    set("LC_ALL", lcAll);
+    set("LC_MESSAGES", undefined);
+    set("LANG", lang);
+    return setup(ctx);
+  } finally {
+    set("LC_ALL", LC_ALL);
+    set("LC_MESSAGES", LC_MESSAGES);
+    set("LANG", LANG);
+  }
+}
+
 test("native sidebar, modal lifecycle, keymap and polling cleanup", async () => {
   let render!: () => any,
     dialog: () => any = () => null,
@@ -106,7 +125,8 @@ test("native sidebar, modal lifecycle, keymap and polling cleanup", async () => 
       },
     },
   };
-  const release = setup(ctx as unknown as Parameters<typeof setup>[0]);
+  const context = ctx as unknown as Parameters<typeof setup>[0];
+  const release = setupWithLocale(context, "zh_CN.UTF-8");
   // The host drops and remounts sidebar.content across the width threshold.
   // A mount shouldn't start or queue another poll.
   const first = await testRender(() => render(), { width: 32, height: 8 });
@@ -211,6 +231,21 @@ test("native sidebar, modal lifecycle, keymap and polling cleanup", async () => 
   expect(signal.aborted).toBe(true);
   expect(released).toBe(1);
   expect(removed).toBe(6);
+
+  for (const [lcAll, lang] of [["en_US.UTF-8", undefined], [undefined, "C.UTF-8"]] as const) {
+    const dispose = setupWithLocale(context, lcAll, lang);
+    try {
+      const view = await testRender(() => render(), { width: 70, height: 8 });
+      try {
+        await view.renderOnce();
+        expect(view.captureCharFrame()).toContain("Process monitor");
+      } finally {
+        view.renderer.destroy();
+      }
+    } finally {
+      dispose();
+    }
+  }
 });
 test("OpenTUI text getter updates the actual rendered frame", async () => {
   const [read, set] = createSignal("first frame");
