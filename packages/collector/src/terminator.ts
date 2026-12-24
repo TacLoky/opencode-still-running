@@ -8,7 +8,7 @@ import type {
 import { setTimeout as wait } from "node:timers/promises";
 import { identity, type OsCollector, type TerminateOptions } from "./types.js";
 import { output } from "./platform/unix.js";
-import { sharedInfrastructure } from "@procscope/protocol";
+import { isCoreProtected, isSharedService } from "@procscope/protocol";
 
 export function protectedPids(
   rows: readonly ProcessSample[],
@@ -42,15 +42,19 @@ export function planKill(
   }
   function guard(pid: number): KillGuardrailCode | undefined {
     const p = byPid.get(pid);
-    if (pid <= 4 || blocked.has(pid) || (p && sharedInfrastructure(p.name, p.commandLine)))
+    if (pid <= 4 || blocked.has(pid) || (p && isCoreProtected(p.name)))
       return "protected";
     if (!p) return "not-found";
+    if (isSharedService(p.name, p.commandLine) && req.allowShared !== true) return "protected";
     if (pid === req.pid && !(Math.abs(req.startedAt - p.startedAt) <= (opts.toleranceMs ?? 0)))
       return "pid-reused";
     const a = owners.get(identity(p));
     if (a?.sessionId && a.sessionId !== req.sessionId) return "wrong-session";
     if (a?.sessionId && a.harness !== owners.get(identity(byPid.get(req.pid)!))?.harness) return "wrong-session";
-    if (
+    if (req.sessionId === null) {
+      if (req.allowUnlinked !== true || a?.harness !== "opencode" || a.sessionId !== null)
+        return "weak-attribution";
+    } else if (
       !a?.sessionId ||
       !["pid-lineage", "inherited-detached", "env-token"].includes(a.method) ||
       !(a.confidence >= 0.95)
@@ -104,6 +108,10 @@ export class SafeProcessTerminator {
     const plan = planKill(req, rows, owners, confirmed, this.options);
     // Do not let a recursive OS kill bypass any descendant guard.
     if (req.dryRun || plan.blocked.length) return plan;
+    if (req.sessionId === null && !preview) {
+      plan.blocked.push({ pid: req.pid, code: "confirmation-required" });
+      return plan;
+    }
     if (
       preview &&
       (preview.size !== plan.candidates.length ||
@@ -147,7 +155,8 @@ export class SafeProcessTerminator {
         }
         if (
           protectedPids(current, this.options.hostPid, this.options.hostRootPids).has(pid) ||
-          sharedInfrastructure(p.name, p.commandLine)
+          pid <= 4 || isCoreProtected(p.name) ||
+          (isSharedService(p.name, p.commandLine) && req.allowShared !== true)
         ) {
           plan.blocked.push({ pid, code: "protected" });
           return false;

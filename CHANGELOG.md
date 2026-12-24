@@ -1,5 +1,14 @@
 # Still Running? — Changelog
 
+## [v0.1.2](https://github.com/TacLoky/opencode-still-running/releases/tag/v0.1.2) — 2026-12-24
+
+- Use native `shell.created` metadata, safe MCP/LSP names and optional read-only `Symbol.for("opencode.processOwners.v1")` hints. Deduplicate events across locations, avoid collector waits in `execute.after` and bound Windows collector waits.
+- Switch between Tree, Top CPU and Top RSS in the 880×680 `x-large` dialog or press `s` in the TUI. The GUI needs only `server-rpc`.
+
+- Show the spawning Session in a centered Desktop dialog (50 rows per page, 20 on narrow screens). Separate filters from sorting and highlight leftovers, CPU usage of at least 5%, and RSS of at least 100 MiB. Use subagent task descriptions only for missing titles and show tool and attribution details.
+
+- Classify processes as protected, shared, unlinked, running or leftover. Separate closed-session leftovers from orphaned jobs. Unlinked and shared trees require high-risk preview and manual confirmation. Core hosts and OS processes remain protected; no automatic cleanup.
+
 ## 0.1.1 — 2026-12-23
 
 - Desktop and TUI now open the cross-conversation view with `/stillrunning` or `/procscope`. `/orphans` opens leftovers. The TUI includes unlinked jobs and counts processes separately from trees.

@@ -1,5 +1,17 @@
 # OpenCode wire contract
 
+## [v0.1.2](https://github.com/TacLoky/opencode-still-running/releases/tag/v0.1.2) — 2026-12-24
+
+The GUI declares only `capabilities = ["server-rpc"]`. Multiple plugin locations share an engine and deduplicate native events. `execute.after` reads cached ownership without waiting for a sample. Windows collector reads have a bounded timeout. MCP/LSP display names are derived without displaying raw command lines.
+
+Read `shell.created` metadata (`sessionID`, optional `callID`) immediately; join shell jobs by shellID when metadata is missing. A closed tab, archive or deletion marks attributed survivors as closed-session leftovers; confirmed post-tool survivors are orphaned jobs, not evidence of tab closure. Shared (MCP/LSP) and Unlinked are separate filters. Neither implies a leftover.
+
+### Optional local owner hints
+
+Plugins sharing the same JavaScript global can register synchronous, read-only providers in `globalThis[Symbol.for("opencode.processOwners.v1")]` (a Set of functions or a Map from names to functions). Each returns an iterable of `{ pid, startedAt?, sessionId, sessionTitle?, toolName?, harness?: "opencode" }`. Use the OS creation time in epoch milliseconds and remove the provider on disposal. Never publish credentials, commands or unbound processes. Up to 512 records are read per sample. Hints cannot add sampling roots or override native ownership; shared services, protected processes and stale identities are excluded.
+
+Manual killTree requires sessionId: null and allowUnlinked: true for an entirely unlinked local OpenCode tree. Shared services additionally require allowShared: true. Both clients warn before preview and confirmation. Tokens bind both flags, force and session identity. Core processes, hosts and their ancestors cannot be overridden. Never clean up automatically.
+
 Still Running? uses the host's `procscope` RPC namespace. There is no separate network service. `harness` is an internal discriminator, not a list of supported products.
 
 ## Events

@@ -1,6 +1,6 @@
 import type { AttributedProcessNode as Node } from "@procscope/protocol";
-import { describe, memory, safe, type Entry } from "../src/gui-state.js";
-import { closed, reason } from "../src/overlay-state.js";
+import { describe, memory, origin, safe, type Entry, type SortMode } from "../src/gui-state.js";
+import { category, leftover, reason, status } from "../src/overlay-state.js";
 
 const ui = require("@opencode/ui");
 
@@ -17,18 +17,20 @@ export function button(
     text,
     label: text,
     variant,
-    size: key === "procscope-manage" ? "small" : "large",
+    size: key === "procscope-manage" ? "small" : "normal",
     shrink: false,
     onPress: view.Handler(run),
     ...(key ? { key } : {}),
   });
 }
 
-const caption = (name: string) => ui.text(name, { size: 14, weight: "medium", color: "text-base" });
+const normal = { color: "text-base", weight: "medium" } as const;
+const strong = { color: "text-strong", weight: "semibold" } as const;
+const caption = (name: string, highlight = false) => ui.text(name, { size: 14, ...(highlight ? strong : normal) });
 export function field(name: string, value: string, key: string, compact = false) {
   return ui.col({ grow: 1, shrink: true, minW: 0, gap: 2 }, [
     compact ? ui.text(name, { size: 13, color: "text-base" }) : caption(name),
-    ui.text(value, { key, size: compact ? 14 : 21, weight: "semibold", tabular: true, color: "text-strong" }),
+    ui.text(value, { key, size: compact ? 14 : 17, weight: "semibold", tabular: true, color: "text-strong" }),
   ]);
 }
 export const warning = (text: string) =>
@@ -43,30 +45,36 @@ export const warning = (text: string) =>
     [ui.text(text, { size: 14, weight: "medium", color: "status-warning", wrap: true })],
   );
 
-const widths = { pid: 84, cpu: 76, rss: 100, status: 72 };
-const line = { w: "full", gap: 12, px: 10, align: "center" } as const;
+const widths = { pid: 68, cpu: 64, rss: 84, status: 80 };
+const column = { grow: 1, shrink: true, minW: 110, truncate: true } as const;
+const sessionColumn = { ...column, grow: 2, minW: 160 };
+const line = { w: "full", gap: 6, px: 8, align: "center" } as const;
+const disclosure = 22;
 const flexible = { grow: 1, shrink: true, minW: 0 } as const;
-function cell(key: keyof typeof widths, value: string, heading = false, alert = false) {
+function cell(key: keyof typeof widths, value: string, heading = false, alert = false, compact = false) {
   const numeric = key !== "status";
   return ui.text(value, {
     key,
-    w: widths[key],
+    w: compact ? 84 : widths[key],
+    wrap: compact,
     shrink: false,
     size: heading ? 14 : 15,
     tabular: numeric,
     textAlign: numeric ? "end" : "center",
-    weight: heading || alert ? "semibold" : "medium",
-    color: alert ? "status-warning" : "text-base",
+    ...normal,
+    ...(heading && { weight: "semibold" as const }),
+    ...(alert && (numeric ? strong : { color: "status-warning", weight: "bold" } as const)),
   });
 }
 
-export function header(narrow: boolean, en = false) {
-  return ui.row({ ...line, key: "process-header", py: 6, fill: "surface-2", radius: 5 }, [
-    ui.text(en ? "Process" : "进程", { ...flexible, size: 14, weight: "semibold", color: "text-base" }),
+export function header(narrow: boolean, en = false, sort: SortMode = "tree") {
+  return ui.row({ ...line, pl: line.px + disclosure + line.gap, key: "process-header", py: 6, fill: "surface-2", radius: 5 }, [
+    ui.text(en ? "Process" : "进程", { ...(narrow ? flexible : column), size: 14, weight: "semibold", color: "text-base" }),
+    !narrow && ui.text(en ? "Session" : "唤起对话", { ...sessionColumn, size: 14, weight: "semibold", color: "text-base" }),
     !narrow && cell("pid", "PID", true),
-    !narrow && cell("cpu", "CPU", true),
-    !narrow && cell("rss", en ? "RSS" : "内存", true),
-    cell("status", en ? "Status" : "状态", true),
+    !narrow && cell("cpu", sort === "cpu" ? "CPU ↓" : "CPU", true),
+    !narrow && cell("rss", (en ? "RSS" : "内存") + (sort === "rss" ? " ↓" : ""), true),
+    cell("status", en ? "Status" : "状态", true, false, narrow),
   ]);
 }
 
@@ -81,10 +89,16 @@ export function processRow(
   en = false,
 ) {
   const p = node.sample;
+  const session = origin(node, en);
+  const sessionStyle = node.attribution.sessionId ? strong : category(node) === "shared"
+    ? normal
+    : { color: "text-weak", weight: "regular" } as const;
+  const highCpu = p.cpuAvailable !== false && p.cpuPercent >= 5;
+  const highRss = p.rssAvailable !== false && p.rssBytes >= 100 * 1024 * 1024;
   const cpu = p.cpuAvailable === false ? "—" : p.cpuPercent.toFixed(1) + "%";
   const rss = p.rssAvailable === false ? "—" : memory(p.rssBytes);
   const label = (depth > 3 ? `↳${depth} ` : "") + safe(p.name);
-  const indent = Math.min(depth, 3) * (narrow ? 4 : 10);
+  const indent = Math.min(depth, 3) * (narrow ? 4 : 8);
   const branch = toggle
     ? ui.iconButton({
         icon: folded ? "chevron-right" : "chevron-down",
@@ -98,15 +112,15 @@ export function processRow(
     : undefined;
   // The disclosure is a sibling of the press target: expanding a branch
   // must never also open its details. Indentation stays in the name budget.
-  const row = ui.row({ ...line, gap: 4, pl: 10 + indent, minH: 35 }, [
-    ui.frame({ w: 26, shrink: false, align: "center" }, [branch]),
+  const row = ui.row({ ...line, pl: line.px + indent, minH: 32 }, [
+    ui.frame({ w: disclosure, shrink: false, align: "center" }, [branch]),
     ui.frame(
       {
         ...flexible,
         direction: "row",
         gap: line.gap,
         align: "center",
-        minH: 35,
+        minH: 32,
         role: "button",
         label: en ? `Inspect ${label}, PID${p.pid}` : `查看${label}详情，PID${p.pid}`,
         help: en ? `Inspect ${label}` : `查看${label}详情`,
@@ -118,21 +132,22 @@ export function processRow(
       },
       [
         ui.text(label, {
-          ...flexible,
+          ...(narrow ? flexible : column),
           truncate: true,
           size: 16,
           weight: "semibold",
           color: selected ? "text-interactive" : "text-strong",
         }),
+        !narrow && ui.text(session, { ...sessionColumn, key: "session", size: 15, ...sessionStyle }),
         !narrow && cell("pid", String(p.pid)),
-        !narrow && cell("cpu", cpu),
-        !narrow && cell("rss", rss),
+        !narrow && cell("cpu", cpu, false, highCpu),
+        !narrow && cell("rss", rss, false, highRss),
         cell(
           "status",
-          en ? closed(node) ? "Leftover" : node.attribution.sessionId ? "Running" : "Unlinked" :
-            closed(node) ? "残留" : node.attribution.sessionId ? "运行中" : "未关联",
+          status(node, en),
           false,
-          closed(node),
+          leftover(node),
+          narrow,
         ),
       ],
     ),
@@ -143,16 +158,19 @@ export function processRow(
       w: "full",
       shrink: false,
       radius: 5,
-      fill: selected ? "surface-selected" : "surface-1",
+      fill: selected ? "surface-selected" : leftover(node) ? "status-warning-bg" : "surface-1",
       hover: "surface-hover",
     },
     [
       row,
       narrow &&
         ui.row({ ...line, wrap: true, pb: 6, justify: "between" }, [
+          ui.text((en ? "Session: " : "唤起对话：") + session, {
+            w: "full", key: "session", size: 14, ...sessionStyle, truncate: true,
+          }),
           caption(`PID ${p.pid}`),
-          caption(`CPU ${cpu}`),
-          caption((en ? "RSS " : "内存") + rss),
+          caption(`CPU ${cpu}`, highCpu),
+          caption((en ? "RSS " : "内存") + rss, highRss),
         ]),
     ],
   );
@@ -212,7 +230,9 @@ export function details(node: Node, narrow: boolean, controls: UiNode, en = fals
           pair(en ? "Write" : "写入", memory(p.io.writeBytesPerSec) + "/s"),
         ),
       pair(en ? "Cmd" : "命令", d.command),
-      pair(en ? "Session" : "对话", d.owner),
+      pair(en ? "Session" : "唤起对话", d.owner),
+      !!d.tool && pair(en ? "Tool" : "唤起工具", d.tool),
+      pair(en ? "Attribution" : "归属方式", d.method),
     ],
   );
 }

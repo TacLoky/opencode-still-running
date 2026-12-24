@@ -1,6 +1,6 @@
 import { parseAgentRoots } from "../discovery.js";
 import { setTimeout as delay } from "node:timers/promises";
-import { spawn } from "node:child_process";
+import { execFile, spawn } from "node:child_process";
 import { createInterface } from "node:readline";
 import {
   delta,
@@ -27,6 +27,22 @@ export function parseWindows(line: string, previous = new Map<number, Counters>(
   return records;
 }
 
+async function bounded<T>(work: Promise<T>, ms: number, signal?: AbortSignal) {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  let cancel: () => void = () => {};
+  try {
+    return await Promise.race([work, new Promise<null>(resolve => {
+      cancel = () => resolve(null);
+      timer = setTimeout(cancel, ms);
+      if (signal?.aborted) cancel();
+      else signal?.addEventListener("abort", cancel, { once: true });
+    })]);
+  } finally {
+    clearTimeout(timer);
+    signal?.removeEventListener("abort", cancel);
+  }
+}
+
 export class WindowsCollector implements OsCollector {
   private previous = new Map<number, Counters>();
   private pending?: Promise<RawProcessRecord[]>;
@@ -35,7 +51,7 @@ export class WindowsCollector implements OsCollector {
   private queue = Promise.resolve();
   private retries = 0;
   private abort = new AbortController();
-  constructor(private options: CollectorOptions = {}) {}
+  constructor(private options: CollectorOptions = {}, private timeoutMs = 15000) {}
   get workerPid() {
     return this.worker.child.pid;
   }
@@ -56,10 +72,27 @@ export class WindowsCollector implements OsCollector {
       error = (error + chunk).slice(-1000);
     });
     child.stdin.write(Buffer.from(worker).toString("base64") + "\n");
+    let stopping: Promise<void> | undefined;
+    async function stop(tree: boolean) {
+      const alive = () => child.exitCode === null && child.signalCode === null && !child.killed;
+      // Terminate descendants before the root; once it exits its PID can be reused.
+      if (tree && process.platform === "win32" && child.pid && alive()) {
+        await bounded(new Promise<void>(resolve => {
+          execFile(`${process.env.SystemRoot ?? "C:\\Windows"}\\System32\\taskkill.exe`,
+            ["/PID", String(child.pid), "/T", "/F"], { windowsHide: true, timeout: 1000 }, () => resolve());
+        }), 1200);
+      }
+      if (alive()) child.kill();
+      child.stdin.destroy();
+      child.stdout.destroy();
+      child.stderr.destroy();
+      await bounded(exited, 1000);
+    }
     return {
       child,
       lines,
       exited,
+      stop: (tree: boolean) => stopping ??= stop(tree),
       get error() {
         return error;
       },
@@ -80,21 +113,20 @@ export class WindowsCollector implements OsCollector {
     const result = this.queue.then(async () => {
       while (!this.closed) {
         const w = this.worker;
-        const timer = setTimeout(() => w.child.kill(), 15000);
+        let timedOut = false;
         try {
           if (w.child.exitCode === null && !w.child.killed) {
             w.child.stdin.write(message + "\n");
-            const line = await w.lines.next();
-            if (!line.done) return line.value;
+            const line = await bounded(w.lines.next(), this.timeoutMs, this.abort.signal);
+            if (line && !line.done) return line.value;
+            timedOut = line === null;
           }
         } catch {
-          w.child.kill();
-        } finally {
-          clearTimeout(timer);
+          // A broken pipe follows the same bounded recovery path as EOF.
         }
+        await w.stop(timedOut);
         if (this.closed) break;
-        w.child.kill();
-        await w.exited;
+        if (timedOut) throw Error("Windows worker timed out");
         if (this.retries >= 3) throw Error("Windows worker exited: " + w.error);
         await delay(100 * 2 ** this.retries++, undefined, { signal: this.abort.signal });
         if (!this.closed) this.worker = this.start();
@@ -110,7 +142,6 @@ export class WindowsCollector implements OsCollector {
   async dispose() {
     this.closed = true;
     this.abort.abort();
-    this.worker.child.kill();
-    await Promise.all([this.worker.exited, this.queue]);
+    await Promise.all([this.worker.stop(false), this.queue]);
   }
 }

@@ -90,18 +90,21 @@ test("native sidebar, modal lifecycle, keymap and polling cleanup", async () => 
         }] } : node, {
           ...node, sample: { ...node.sample, pid: 334, name: "anonymous" },
           attribution: { sessionId: null, sessionClosedAt: null, sessionClosedReason: null },
+        }, {
+          ...node, sample: { ...node.sample, pid: 336, name: "mcp-server" },
+          attribution: { sessionId: null, sessionClosedAt: null, sessionClosedReason: null },
         }] }),
         logs: async () => ({ lines: [{ text: "recent log" }] }),
         killTree: async (q: any) => {
           kills.push(q);
           return {
             dryRun: q.dryRun,
-            candidates: withChild ? [335, 333] : [333],
+            candidates: withChild ? [335, 333] : [q.pid],
             killed: q.dryRun ? [] : [333],
             blocked: [],
             ...(q.dryRun && { confirmationToken: "preview", identities: [
               ...(withChild ? [{ pid: 335, startedAt: childStart, parentPid: childParent }] : []),
-              { pid: 333, startedAt: 1, parentPid: null },
+              { pid: q.pid, startedAt: 1, parentPid: null },
             ] }),
           };
         },
@@ -158,9 +161,16 @@ test("native sidebar, modal lifecycle, keymap and polling cleanup", async () => 
       expect(frame).toContain("Build");
       expect(frame).toContain("worker");
       expect(frame).toContain("anonymous");
-      await press("down");
-      await press("x");
-      expect(kills).toHaveLength(0);
+      for (const pid of [334, 336]) {
+        await press("down");
+        await press("x");
+        await modal.renderOnce();
+        expect(modal.captureCharFrame()).toContain("高风险手动终止");
+        expect(modal.captureCharFrame()).toContain(pid === 334 ? "请核对PID" : "MCP");
+        await press("y");
+        expect(kills.splice(0)).toMatchObject([true, false].map(dryRun =>
+          ({ pid, dryRun, sessionId: null, allowUnlinked: true, allowShared: pid === 336 })));
+      }
       await press("l");
       await modal.renderOnce();
       expect(modal.captureCharFrame()).toContain("Unlinked");

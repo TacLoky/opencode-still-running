@@ -141,10 +141,11 @@ const alert = object({
   closedReason: nullable(id),
   reason: id,
 });
-const target = { pid, startedAt: count, sessionId: id };
+const target = { pid, startedAt: count, sessionId: nullable(id) };
 const processIdentity = object({ pid, startedAt: count, parentPid: nullable(count) });
-const preview = object({ ...target, dryRun: (x) => x === true }, { force: bool });
-const execute = object({ ...target, dryRun: (x) => x === false, confirmationToken: id }, { force: bool });
+const permissions = { force: bool, allowUnlinked: bool, allowShared: bool };
+const preview = object({ ...target, dryRun: (x) => x === true }, permissions);
+const execute = object({ ...target, dryRun: (x) => x === false, confirmationToken: id }, permissions);
 const totals = {
   processCount: count,
   cpuPercent: amount,

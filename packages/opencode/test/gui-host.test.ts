@@ -9,6 +9,7 @@ type Ui = {
   w?: number | string;
   h?: number | string;
   minH?: number;
+  minW?: number;
   pl?: number;
   px?: number;
   pad?: number;
@@ -71,7 +72,11 @@ const proc = (
 
 test("shipped Desktop bundle: home, global tree, filters, selection, actions and recovery", async () => {
   const path = process.env.PROCSCOPE_GUI_OUTDIR ?? join(import.meta.dir, "../dist/gui-experimental");
+  const manifest = await Bun.file(join(path, "plugin.toml")).text();
+  const capabilities: string[] = JSON.parse(/^capabilities\s*=\s*(\[.*\])\s*$/m.exec(manifest)?.[1] ?? "[]");
+  expect(capabilities).toEqual(["server-rpc"]);
   const source = await Bun.file(join(path, "init.js")).text();
+  expect(source).not.toMatch(/GetService\s*\(\s*["'`]Windows["'`]\s*\)/);
   expect(source).not.toContain("当前对话");
   const callbacks: Record<string, () => void> = {};
   const signal = (key: string) => ({
@@ -89,8 +94,12 @@ test("shipped Desktop bundle: home, global tree, filters, selection, actions and
   let malformed: unknown,
     narrow = false;
   const abandoned = proc(22, "old", true, [proc(23, "old", true)]);
+  abandoned.attribution.toolName = "shell";
+  abandoned.attribution.sessionTitle = "Build tools";
   const tree = proc(20, null, false, [proc(21, "other", false, [abandoned])]);
   let roots = [tree, proc(24, null), proc(25, "live"), proc(26, null), abandoned];
+  roots[1]!.sample.name = "agy.exe";
+  roots[2]!.attribution.sessionTitle = "executor: Review changes";
   let live = ["a", "b", "c"];
   let inventory: string[] | undefined, failed = false, hold = false, release!: () => void;
   let leafStart = 23, leafParent = 22;
@@ -181,8 +190,18 @@ test("shipped Desktop bundle: home, global tree, filters, selection, actions and
   const commands: Record<string, () => void> = {};
   type Contribution = { at: string; id: string; size?: string; render: (view: unknown) => Ui };
   let footer!: Contribution, dialog!: Contribution;
+  const privileged = new Map([
+    ["Windows", "windows"], ["Process", "process"], ["Embeds", "embeds"],
+    ["Terminal", "terminal"], ["Secrets", "secrets"], ["Shaders", "shaders"],
+    ["Network", "network"], ["Power", "power"],
+  ]);
   const ctx = {
-    GetService: (key: keyof typeof services) => services[key],
+    GetService(key: string) {
+      const required = privileged.get(key);
+      if (required && !capabilities.includes(required)) throw new Error(`Missing capability: ${required}`);
+      if (!Object.hasOwn(services, key)) throw new Error(`Unexpected service: ${key}`);
+      return services[key as keyof typeof services];
+    },
     AddSlot(c: Contribution) {
       footer = c;
       return handle;
@@ -221,6 +240,9 @@ test("shipped Desktop bundle: home, global tree, filters, selection, actions and
     (name: string) => (name === "@opencode/ui" ? ui : { defineWindow: (fn: unknown) => fn }),
     () => 0,
   );
+  for (const [key, capability] of privileged)
+    expect(() => ctx.GetService(key)).toThrow(`Missing capability: ${capability}`);
+  expect(() => ctx.GetService("Unknown")).toThrow("Unexpected service: Unknown");
   mod.exports(ctx);
   const render = (c = dialog) => flatten(c.render(view));
   const text = (c = dialog) =>
@@ -331,7 +353,12 @@ test("shipped Desktop bundle: home, global tree, filters, selection, actions and
   click("English");
   await tick();
   expect(text()).toContain("GPU No data");
+  expect(text()).toContain("Sort:");
+  expect(render().find(x => x.key === "process-header")!.children!.map(x => x.text))
+    .toEqual(["Process", "Session", "PID", "CPU", "RSS", "Status"]);
+  expect(text()).toContain("Unlinked (ACP)");
   inspect(22);
+  for (const field of ["Session", "Tool", "Attribution", "Native PID lineage"]) expect(text()).toContain(field);
   click("Tree history");
   await tick();
   expect(text()).toContain("█  22.00%");
@@ -341,17 +368,29 @@ test("shipped Desktop bundle: home, global tree, filters, selection, actions and
   await tick();
   expect(opened).toBe(dialog.id);
   expect(dialog.size).toBe("x-large");
+  expect(text()).toContain("排序：");
   expect(dialog.render(view)).toMatchObject({ w: "full", h: "full", scrollY: true, minH: 0 });
   expect(text()).toContain("全部后台(7)");
   expect(value("summary-total")).toBe("7");
   expect(
     render()
       .filter((x) => x.variant)
-      .slice(2, 6)
+      .slice(2, 10)
       .map((x) => x.text),
-  ).toEqual(["全部后台(7)", "已关闭残留(2)", "未关联(3)", "刷新"]);
+  ).toEqual(["全部后台(7)", "残留孤儿(2)", "未关联(3)", "共享服务(0)", "树形", "最高CPU", "最高内存", "刷新"]);
   const header = render().find((x) => x.key === "process-header")!;
-  expect(header.children!.map((x) => x.text)).toEqual(["进程", "PID", "CPU", "内存", "状态"]);
+  expect(header.children!.map((x) => x.text)).toEqual(["进程", "唤起对话", "PID", "CPU", "内存", "状态"]);
+  const job = (pid: number) => jobs().find(x => x.key === `job-${pid}-${pid}`)!;
+  const cell = (pid: number, key: string) => flatten(job(pid)).find(x => x.key === key);
+  const session = (pid: number) => cell(pid, "session")?.text;
+  expect(cell(22, "session")).toMatchObject({ color: "text-strong", weight: "semibold" });
+  expect(cell(24, "session")).toMatchObject({ color: "text-weak", weight: "regular" });
+  expect(job(22).fill).toBe("status-warning-bg");
+  expect(cell(22, "status")).toMatchObject({ color: "status-warning", weight: "bold" });
+  expect(session(22)).toBe("Build tools");
+  expect(session(24)).toBe("未关联（ACP会话进程）");
+  expect(session(25)).toBe("executor: Review changes");
+  expect(session(26)).toBe("未关联");
   for (const col of ["pid", "cpu", "rss", "status"]) {
     const widths = render()
       .filter((x) => x.key === col)
@@ -384,7 +423,8 @@ test("shipped Desktop bundle: home, global tree, filters, selection, actions and
   inspect(22);
   expect(text()).toContain("tcp:8888");
   const fields = flatten(render().find((x) => x.key === "process-details")!);
-  for (const name of ["PID", "父PID", "已运行", "CPU", "内存", "端口", "命令", "对话"]) {
+  for (const name of ["PID", "父PID", "已运行", "CPU", "内存", "端口", "命令", "唤起对话", "Build tools",
+    "唤起工具", "shell", "归属方式", "原生进程链路"]) {
     expect(fields.some((x) => x.text === name)).toBe(true);
   }
   for (const [start, parent] of [[24, 22], [23, 21]] as const) {
@@ -445,6 +485,8 @@ test("shipped Desktop bundle: home, global tree, filters, selection, actions and
   consoleNode.sample.name = "conhost.exe";
   consoleNode.children = [proc(102, null, false, [proc(103, null)])];
   hostNode.children = [consoleNode, proc(104, null)];
+  consoleNode.children[0]!.sample.name = "services.exe";
+  hostNode.children[1]!.sample.commandLine = "node mcp-server";
   roots = [hostNode];
   routed = "";
   narrow = true;
@@ -452,14 +494,36 @@ test("shipped Desktop bundle: home, global tree, filters, selection, actions and
   await tick();
   expect(value("procscope-count", footer)).toBe("3");
   expect(value("summary-total")).toBe("3");
-  expect(text()).toContain("未关联(3)");
+  expect(text()).toContain("未关联(1)");
   expect(text()).not.toContain("conhost.exe");
-  click("已关闭残留(0)");
+  click("残留孤儿(0)");
   expect(text()).toContain("此分类暂无进程");
   click("全部后台(3)");
+  expect(session(104)).toContain("共享服务（跨对话）");
+  expect(cell(104, "session")).toMatchObject({ color: "text-base", weight: "medium" });
   inspect(102);
   expect(text()).toContain("仅查看");
   expect(text()).not.toContain("正常终止");
+  for (const [pid, filter, banner, label] of [
+    [103, "未关联(1)", "请核对PID", "未关联对话"],
+    [104, "共享服务(1)", "MCP或语言服务", "共享服务"],
+  ] as const) {
+    click("返回列表");
+    click(filter);
+    inspect(pid);
+    expect(text()).toContain(banner);
+    candidates = [pid];
+    click("正常终止…");
+    await tick();
+    expect(text()).toContain(banner);
+    expect(text()).toContain(`对话：${label}（高风险手动终止）`);
+    click("确认执行");
+    await tick();
+    expect(kills.at(-1)).toMatchObject({ pid, dryRun: false, allowShared: pid === 104,
+      sessionId: null, allowUnlinked: true, confirmationToken: "mock" });
+  }
+  click("返回列表");
+  click("全部后台(3)");
   for (const bad of [
     { output: { roots: null } },
     { error: "secret" },
@@ -485,7 +549,6 @@ test("shipped Desktop bundle: home, global tree, filters, selection, actions and
   expect(value("summary-total")).toBe("0");
   expect(value("procscope-count", footer)).toBe("0");
 
-  // 2.6.6 opencode-ui/dialog.rs clamps XLarge to (window - 32, window - 96).
   // Reproduce eight trees, including a deep branch, rather than 20 flat labels.
   const names = ["pythonw.exe", "node.exe", "powershell.exe", "opencode-cli-worker.exe"];
   roots = Array.from({ length: 8 }, (_, i) => proc(300 + i, null));
@@ -498,15 +561,21 @@ test("shipped Desktop bundle: home, global tree, filters, selection, actions and
   }
   const longName = "background-" + "language-server-".repeat(9) + "worker.exe";
   roots[7]!.sample.name = longName;
+  roots[7]!.sample.rssBytes = 100 * 1024 * 1024;
+  roots[7]!.sample.cpuPercent = 5;
   narrow = false;
   click("刷新");
   await tick();
   expect(value("summary-trees")).toBe("8");
   expect(value("summary-total")).toBe("20");
   expect(jobs()).toHaveLength(20);
-  expect(render().find((x) => x.key === "summary-total")!.size).toBe(21);
+  expect(render().find((x) => x.key === "summary-total")!.size).toBe(17);
   expect(render().find((x) => x.text === "Still Running? · 后台进程管理")!.size).toBe(20);
-  expect(render().find((x) => x.text === "刷新")!.size).toBe("large");
+  expect(render().find((x) => x.text === "刷新")!.size).toBe("normal");
+  for (const metric of ["cpu", "rss"]) {
+    expect(cell(307, metric)).toMatchObject({ color: "text-strong", weight: "semibold" });
+    expect(cell(306, metric)).toMatchObject({ color: "text-base", weight: "medium" });
+  }
   const row = jobs().find((x) => x.key === "job-410-410")!;
   const line = row.children![0]!;
   const [indent, press] = line.children!;
@@ -515,36 +584,37 @@ test("shipped Desktop bundle: home, global tree, filters, selection, actions and
     weight: "semibold",
   });
   expect(flatten(row).find((x) => x.key === "cpu")?.size).toBe(15);
-  expect(press!.children!.length).toBe(5);
-  const fixed = press!.children!.slice(1).reduce((sum, x) => sum + Number(x.w), 0);
-  for (const windowWidth of [768, 2000]) {
-    const width = Math.min(880, windowWidth - 32);
-    const body = dialog.render(view).children![0]!;
-    // Include a conservative 16pt scroll gutter. These are budgets, not pixel measurements.
-    const remaining =
-      width -
-      2 * body.pad! -
-      16 -
-      line.pl! -
-      line.px! -
-      Number(indent!.w) -
-      line.gap! -
-      fixed -
-      4 * press!.gap!;
-    expect(remaining).toBeGreaterThan(220);
-    expect(body.shrink).toBe(false);
-  }
-  expect(Math.floor((680 - 220) / (line.minH! + 2))).toBeGreaterThanOrEqual(12);
+  expect(press!.children!.length).toBe(6);
+  expect(press!.children![0]).toMatchObject({ grow: 1, shrink: true, minW: 110, truncate: true });
+  expect(press!.children![1]).toMatchObject({ grow: 2, shrink: true, minW: 160, truncate: true });
+  expect(press!.children!.slice(2).map(x => x.w)).toEqual([68, 64, 84, 80]);
+  const fixed = press!.children!.slice(2).reduce((sum, x) => sum + Number(x.w), 0);
+  const body = dialog.render(view).children![0]!;
+  expect(body).toMatchObject({ pad: 12, gap: 6, shrink: false });
+  expect(line).toMatchObject({ minH: 32, px: 8, pl: 32, gap: 6 });
+  expect(indent!.w).toBe(22);
+  // Desktop 2.6.6 x-large, including a 16pt scrollbar allowance.
+  const available = 880 - 2 * body.pad! - 16 - line.px! - Number(indent!.w) - line.gap! - fixed - 5 * press!.gap!;
+  expect(available - job(300).children![0]!.pl!).toBe(470);
+  expect(available - line.pl!).toBe(446);
+  expect(available - line.pl!).toBeGreaterThanOrEqual(110 + 160);
+  // Estimated list budget, charts collapsed: title, summary, toolbar, warning and header.
+  const chrome = 2 * body.pad! + 5 * body.gap! + 32 + 56 + 32 + 30 + 32;
+  expect(Math.floor((680 - chrome) / (line.minH! + 2))).toBeGreaterThanOrEqual(13);
   inspect(307);
   expect(render().find((x) => x.text === longName)).toMatchObject({ wrap: true, selectable: true });
   click("返回列表");
+  roots.splice(7, 0, proc(308, "extra"));
+  click("刷新");
+  await tick();
   narrow = true;
-  expect(jobs()).toHaveLength(16);
+  expect(jobs()).toHaveLength(20);
+  expect(session(300)).toBe("唤起对话：未关联");
   expect(jobs()[0]!.children!.length).toBe(2);
   const compactLine = jobs().find((x) => x.key === "job-410-410")!.children![0]!;
   const [compactIndent, compactPress] = compactLine.children!;
   expect(compactPress!.children!).toHaveLength(2);
-  const smallCard = Math.min(880, 376 - 32);
+  const smallCard = 376 - 32;
   const compactName =
     smallCard -
     2 * dialog.render(view).children![0]!.pad! -
@@ -558,7 +628,7 @@ test("shipped Desktop bundle: home, global tree, filters, selection, actions and
   expect(compactName).toBeGreaterThanOrEqual(150);
   expect(flatten(jobs()[0]!).some((x) => x.text === "PID 300")).toBe(true);
   click("下一页");
-  expect(jobs()).toHaveLength(4);
+  expect(jobs()).toHaveLength(1);
   inspect(307);
   click("刷新");
   await tick();
@@ -575,7 +645,7 @@ test("shipped Desktop bundle: home, global tree, filters, selection, actions and
   roots = [proc(500, "live", false, children)];
   click("刷新");
   await tick();
-  expect(text()).toContain("1/5页");
+  expect(text()).toContain("1/4页");
   inspect(500);
   expect(dialog.render(view)).toMatchObject({ h: "full", scrollY: true });
   expect(render().find((x) => x.text === "正常终止…")?.onPress).toBeFunction();
@@ -595,10 +665,27 @@ test("shipped Desktop bundle: home, global tree, filters, selection, actions and
   expect(kills.at(-1)?.dryRun).toBe(true);
   click("返回列表");
   narrow = false;
-  expect(jobs()).toHaveLength(32);
+  expect(jobs()).toHaveLength(50);
   click("下一页");
-  click("下一页");
-  expect(jobs()).toHaveLength(7);
-  expect(text()).toContain("3/3页");
+  expect(jobs()).toHaveLength(21);
+  expect(text()).toContain("2/2页");
   expect(text()).not.toContain("下一页");
+  children[69]!.sample.cpuPercent = 90;
+  children[68]!.sample.rssBytes = 99999999;
+  click("刷新");
+  await tick();
+  click("最高CPU");
+  expect(text()).toContain("CPU ↓");
+  expect(jobs()[0]?.key).toBe("job-570-570");
+  expect(render().some(x => x.label === "收起worker500")).toBe(false);
+  click("下一页");
+  inspect(565);
+  click("返回列表");
+  expect(text()).toContain("2/2页");
+  expect(jobs().find(x => x.fill === "surface-selected")?.key).toBe("job-565-565");
+  click("最高内存");
+  expect(text()).toContain("内存 ↓");
+  expect(jobs()[0]?.key).toBe("job-569-569");
+  click("树形");
+  expect(jobs()[0]?.key).toBe("job-500-500");
 });

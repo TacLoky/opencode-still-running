@@ -4,6 +4,42 @@ import { join } from "node:path";
 import { WindowsCollector, NvidiaSmiProvider } from "@procscope/collector";
 import { ProcScopeEngine, flatten } from "../src/index.js";
 
+for (const shared of [false, true]) test.skipIf(process.platform !== "win32")(
+  `live manual stop of disposable two-node tree, shared=${shared}`,
+  async () => {
+    const path = join(process.env.TEMP!, `${shared ? "mcp" : "worker"}-${crypto.randomUUID()}.json`);
+    const engine = new ProcScopeEngine({
+      localOpenCode: true, collector: new WindowsCollector(), hostRootPids: [process.pid], gpu: null,
+    });
+    const child = Bun.spawn([process.execPath, join(import.meta.dir, "fixture.ts"), path], {
+      stdin: "ignore", stdout: "pipe", stderr: "inherit",
+    });
+    try {
+      const ready = await child.stdout.getReader().read();
+      const leaf = JSON.parse(new TextDecoder().decode(ready.value)).pid;
+      for (let i = 0; i < 100 && !(await Bun.file(path).exists()); i++) await Bun.sleep(20);
+      expect((await Bun.file(path).json()).pid).toBe(leaf);
+      const node = (await engine.snapshot()).roots.find(n => n.sample.pid === child.pid)!;
+      expect(node.children.map(n => n.sample.pid)).toEqual([leaf]);
+      const q = { pid: child.pid, startedAt: node.sample.startedAt, sessionId: null, force: true, dryRun: true } as const;
+      expect((await engine.killTree(q)).blocked[0]?.code).toBe(shared ? "protected" : "weak-attribution");
+      const request = { ...q, allowUnlinked: true, allowShared: shared };
+      const plan = await engine.killTree(request);
+      expect(plan.candidates).toEqual([leaf, child.pid]);
+      expect(plan.confirmationToken).toBeTruthy();
+      expect(child.exitCode).toBeNull();
+      const result = await engine.killTree({ ...request, dryRun: false, confirmationToken: plan.confirmationToken! });
+      expect(result.blocked).toEqual([]);
+      expect(result.killed).toEqual([leaf, child.pid]);
+      await child.exited;
+    } finally {
+      if (child.exitCode === null) child.kill();
+      await engine.dispose();
+      await unlink(path).catch(() => {});
+    }
+  }, 20000,
+);
+
 test.skipIf(process.platform !== "win32")(
   "live Windows: TCP, RSS, tool attribution, orphan and confirmed leaf-first kill",
   async () => {

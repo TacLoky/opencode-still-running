@@ -6,7 +6,7 @@ import {
   type ChartResponse,
 } from "@procscope/protocol";
 import { english, plots } from "../src/presentation.js";
-import { identity, initial, result, title, trees, type View as Review } from "../src/overlay-state.js";
+import { caution, identity, initial, result, title, trees, type View as Review } from "../src/overlay-state.js";
 import {
   confirm,
   entries,
@@ -20,13 +20,13 @@ import {
   summary,
   tabState,
   type Filter,
+  type SortMode,
 } from "../src/gui-state.js";
 import { button, details, field, header, processRow, warning } from "./layout.js";
 
 const plugin = require("@opencode/plugin");
 const ui = require("@opencode/ui");
 // Bound the native node count, not the number of rows visible in the viewport.
-const pageSize = 32;
 
 module.exports = plugin.defineWindow((ctx) => {
   const server = ctx.GetService("Server");
@@ -55,6 +55,7 @@ module.exports = plugin.defineWindow((ctx) => {
   let selected = "",
     inspecting = false,
     filter: Filter = "all",
+    sort: SortMode = "tree",
     page = 0;
   let review: Review | undefined,
     reviewedShape = "";
@@ -205,7 +206,7 @@ module.exports = plugin.defineWindow((ctx) => {
     }
   }
   function list() {
-    return entries(roots ?? [], filter, folded);
+    return entries(roots ?? [], filter, folded, sort);
   }
   function current() {
     return list().find((r) => identity(r.node) === selected)?.node;
@@ -333,7 +334,7 @@ module.exports = plugin.defineWindow((ctx) => {
   const dialog = ctx.AddDialog({
     id,
     title: "Still Running?",
-    // v2.6.6 dialog.rs: min(880, windowW-32) × min(680, windowH-96).
+    // v2.6.6 dialog.rs: keep the table centered at 880 × 680.
     // overlays.rs gives fixed sizes no outer scroller. Own the overflow here.
     size: "x-large",
     onDismiss() {
@@ -345,8 +346,6 @@ module.exports = plugin.defineWindow((ctx) => {
       const node = current();
       const target = selected;
       const pending = review;
-      // At the host's 768pt breakpoint an x-large card is at least 736pt
-      // wide. Below that, stack metrics instead of squeezing the process name.
       const narrow = layout.Narrow();
       const tools = () => ui.row({ gap: 6, wrap: true }, [
         button(view, t("English", "中文"), () => {
@@ -379,7 +378,7 @@ module.exports = plugin.defineWindow((ctx) => {
           [data === null ? t("历史不可用", "History unavailable") : t("正在读取…", "Loading…")])
           .map(text => ui.text(text, { size: 15, tabular: true, wrap: true })),
       ]);
-      const mode = pending?.pending ? "preview" : inspecting ? "details" : `list-${filter}-${page}`;
+      const mode = pending?.pending ? "preview" : inspecting ? "details" : `list-${filter}-${sort}-${page}`;
       const frame = (children: (UiNode | false | undefined)[]) =>
         ui.frame(
           {
@@ -392,7 +391,7 @@ module.exports = plugin.defineWindow((ctx) => {
             clip: true,
           },
           [
-            ui.col({ gap: 8, w: "full", shrink: false, pad: narrow ? 12 : 16 }, [
+            ui.col({ gap: 6, w: "full", shrink: false, pad: narrow ? 10 : 12 }, [
               ui.row({ w: "full", gap: 8, align: "center", justify: "between", wrap: true }, [
                 ui.text(t("Still Running? · 后台进程管理", "Still Running? · Background processes"), {
                   key: "procscope-manager-title",
@@ -431,6 +430,7 @@ module.exports = plugin.defineWindow((ctx) => {
             field(t("涉及进程", "Processes"), String(pids.length), "affected"),
           ]),
           ui.text(t("对话：", "Session: ") + safe(session), { wrap: true, size: 15, color: "text-base" }),
+          warning(caution(node, en)),
           ui.text(
             request.force ? t("立即强制结束，未保存的数据可能丢失。", "Force stop immediately. Unsaved data may be lost.") : t("宽限期后仍未退出的进程会被强制结束。", "Survivors will be force-stopped after the grace period."),
             { color: "status-warning", size: 15, wrap: true },
@@ -447,7 +447,7 @@ module.exports = plugin.defineWindow((ctx) => {
         ]);
       }
       if (busy) return frame([ui.text(t("正在处理，请稍候…", "Working…"))]);
-      const limit = narrow ? 16 : pageSize;
+      const limit = narrow ? 20 : 50;
       const pages = Math.max(1, Math.ceil(items.length / limit));
       page = Math.min(page, pages - 1);
       if (inspecting && node) {
@@ -464,6 +464,7 @@ module.exports = plugin.defineWindow((ctx) => {
             button(view, t("刷新", "Refresh"), poll),
           ]),
           !!message && ui.text(message, { wrap: true, size: 15 }),
+          !block && warning(caution(node, en)),
           details(
             node,
             narrow,
@@ -484,27 +485,37 @@ module.exports = plugin.defineWindow((ctx) => {
       }
       const tab = (label: string, value: Filter) =>
         button(view, label, () => change(value), filter === value ? "primary" : "outline");
+      const order = (label: string, value: SortMode) =>
+        button(view, label, () => { sort = value; go(0); }, sort === value ? "primary" : "outline");
       return frame([
-        ui.row({ w: "full", fill: "surface-1", radius: 7, px: 12, py: 7, gap: 10, wrap: narrow }, [
+        ui.row({ w: "full", fill: "surface-1", radius: 7, px: 12, py: 5, gap: 10, wrap: narrow }, [
           field(t("进程", "Processes"), String(stats.total), "summary-total"),
           field(t("进程树", "Trees"), String(stats.trees), "summary-trees"),
           field("CPU", stats.cpu, "summary-cpu"),
           field(t("内存", "RSS"), stats.rss, "summary-memory"),
         ]),
         !!stats.warning && warning(stats.warning),
-        ui.row({ gap: 8, wrap: true, align: "center" }, [
-          tab(`${t("全部后台", "All")}(${stats.total})`, "all"),
-          tab(`${t("已关闭残留", "Leftovers")}(${stats.count})`, "closed"),
-          tab(`${t("未关联", "Unlinked")}(${stats.unknown})`, "unknown"),
-          button(view, t("刷新", "Refresh"), poll),
-          !!items.length && ui.text(t("点击进程查看详情", "Select a process for details"), { size: 14, color: "text-base" }),
+        ui.row({ w: "full", gap: 6, wrap: true, align: "center", justify: "between" }, [
+          ui.row({ gap: 4, wrap: true, align: "center" }, [
+            tab(`${t("全部后台", "All")}(${stats.total})`, "all"),
+            tab(`${t("残留孤儿", "Leftovers")}(${stats.count})`, "closed"),
+            tab(`${t("未关联", "Unlinked")}(${stats.unlinked})`, "unknown"),
+            tab(`${t("共享服务", "Shared")}(${stats.shared})`, "shared"),
+          ]),
+          ui.row({ gap: 4, wrap: true, align: "center" }, [
+            ui.text(t("排序：", "Sort:"), { size: 14, color: "text-base", weight: "medium" }),
+            order(t("树形", "Tree"), "tree"),
+            order(t("最高CPU", "Top CPU"), "cpu"),
+            order(t("最高内存", "Top RSS"), "rss"),
+            button(view, t("刷新", "Refresh"), poll),
+          ]),
         ]),
         !!message && ui.text(message, { wrap: true }),
         !items.length &&
           ui.text(filter === "all" ? t("未发现后台进程", "No background processes") : t("此分类暂无进程", "No matches"), { color: "text-weak", py: 8 }),
         !!items.length &&
           ui.col({ w: "full", gap: 2, shrink: false }, [
-            header(narrow, en),
+            header(narrow, en, sort),
             ...items.slice(page * limit, (page + 1) * limit).map((entry) => {
               const n = entry.node,
                 key = identity(n);
@@ -528,7 +539,7 @@ module.exports = plugin.defineWindow((ctx) => {
                 selected === key,
                 narrow,
                 choose,
-                filter === "all" && n.children.length ? toggle : undefined,
+                sort === "tree" && filter === "all" && n.children.length ? toggle : undefined,
                 folded.has(key),
                 en,
               );
@@ -545,7 +556,7 @@ module.exports = plugin.defineWindow((ctx) => {
   });
   ctx.AddCommand({
     id: "orphans",
-    title: t("Still Running? · 已关闭残留", "Still Running? · Leftovers"),
+    title: t("Still Running? · 残留孤儿", "Still Running? · Leftovers"),
     slash: { name: "orphans" },
     run: () => open("closed"),
   });

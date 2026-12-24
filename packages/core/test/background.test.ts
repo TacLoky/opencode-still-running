@@ -18,6 +18,100 @@ function row(pid: number, parentPid: number, name = "worker"): RawProcessRecord 
   };
 }
 
+test("external ownership stays within sampled trees, respects native evidence and survives archive", async () => {
+  const rows = [row(100, 1), row(101, 100), row(102, 101), row(103, 100, "services.exe"),
+    row(104, 100, "mcp-server"), row(105, 100), row(106, 100), row(107, 100), row(108, 100),
+    { ...row(109, 100), envTokens: { runId: "native" } }, row(110, 1)];
+  let owners = rows.map(({ pid }) => ({ pid, sessionId: pid === 106 ? "" : "task",
+    startedAt: pid === 105 ? 10106 : pid, sessionTitle: "Fallback", toolName: "bridge" }));
+  const engine = new ProcScopeEngine({
+    localOpenCode: true, gpu: null, hostRootPids: [100], orphan: { softDelayMs: 0, graceMs: 0 },
+    externalOwners: () => [...owners.filter(o => o.pid !== 102 && o.pid !== 107),
+      { pid: 107, sessionId: "other", harness: "unknown" as "opencode" }, { pid: 999, sessionId: "absent" }],
+    collector: { sample: async () => rows, dispose: async () => {} },
+  });
+  const base = { version: 1, harness: "opencode", timestamp: 100, sessionId: "native" } as const;
+  try {
+    engine.ingest({ ...base, type: "shell.spawn", pid: 108, startedAt: 108, toolId: "t" });
+    engine.ingest({ ...base, type: "shell.prepare", runId: "native", toolId: "env", startedAt: 109, command: "demo", cwd: "/work" });
+    const nodes = flatten((await engine.snapshot()).roots);
+    const owner = (pid: number) => nodes.find(n => n.sample.pid === pid)?.attribution;
+    expect(owner(101)).toMatchObject({ sessionId: "task", sessionTitle: "Fallback", confidence: 1, method: "pid-lineage", toolName: "bridge" });
+    expect(owner(102)).toMatchObject({ sessionId: "task", sessionTitle: "Fallback", toolName: "bridge" });
+    for (const pid of [103,104,105,106,107]) expect(owner(pid)?.sessionId).toBeNull();
+    for (const pid of [108,109]) expect(owner(pid)?.sessionId).toBe("native");
+    for (const pid of [100,110,999]) expect(owner(pid)).toBeUndefined();
+    engine.ingest({ ...base, sessionId: "task", type: "session.update", title: "Exact title" });
+    expect((await engine.snapshot()).roots[0]?.attribution.sessionTitle).toBe("Exact title");
+    owners = [];
+    engine.ingest({ ...base, sessionId: "task", type: "session.end", reason: "session.archived" });
+    const root = (await engine.snapshot()).roots[0]!;
+    for (const n of [root, root.children[0]!]) {
+      expect(n.attribution.sessionTitle).toBe("Exact title");
+      expect(n.orphan).toBe("confirmed");
+    }
+  } finally { await engine.dispose(); }
+});
+
+test("shell probes expand one sample, not the host boundary; expired hints never bind", async () => {
+  const rows = [row(100, 1), row(101, 100), row(102, 100), row(103, 1)];
+  const engine = new ProcScopeEngine({
+    localOpenCode: true, gpu: null, hostRootPids: [100],
+    collector: { sample: async () => rows, dispose: async () => {} },
+  });
+  try {
+    for (const pid of [101,102,103]) engine.observeShell({
+      version: 1, type: "shell.spawn", harness: "opencode", sessionId: "job", toolId: "tool", pid,
+      timestamp: Date.now() - (pid === 102 ? 11000 : 0), startedAt: pid + 5000,
+    });
+    const nodes = flatten((await engine.snapshot()).roots);
+    expect(engine["sampleRoots"]).toEqual([100,101,102,103]);
+    expect(engine["protectedRoots"]).toEqual([100]);
+    expect(nodes.map(n => [n.sample.pid, n.attribution.sessionId])).toEqual([[101,"job"],[102,null]]);
+  } finally { await engine.dispose(); }
+});
+
+test("local env token is strong except for shared services", async () => {
+  const rows = [row(100, 1), ...["worker", "mcp-server"].map((name, i) => ({
+    ...row(101+i, 100, name), envTokens: { runId: "unique" },
+  }))];
+  const engine = new ProcScopeEngine({
+    gpu: null, localOpenCode: true, hostRootPids: [100],
+    collector: { sample: async () => rows, dispose: async () => {} },
+  });
+  try {
+    engine.ingest({ version: 1, harness: "opencode", sessionId: "s", timestamp: Date.now(),
+      type: "shell.prepare", runId: "unique", toolId: "tool", startedAt: 101, command: "demo", cwd: "/work" });
+    const [worker, service] = (await engine.snapshot()).roots;
+    expect(worker?.attribution).toMatchObject({ sessionId: "s", method: "env-token", confidence: 1 });
+    expect(service?.attribution.sessionId).toBeNull();
+  } finally { await engine.dispose(); }
+});
+
+test("manual preview binds shared privilege and cannot be replayed", async () => {
+  const rows = [row(900100, 1), row(900101, 900100), row(900102, 900101)];
+  const engine = new ProcScopeEngine({
+    gpu: null, localOpenCode: true, hostRootPids: [900100],
+    collector: { sample: async () => rows, dispose: async () => {} },
+  });
+  const q = { pid: 900101, startedAt: 900101, sessionId: null, dryRun: true,
+    allowUnlinked: true, allowShared: false } as const;
+  try {
+    await engine.snapshot();
+    const preview = await engine.killTree(q);
+    expect(preview.confirmationToken).toBeTruthy();
+    const execute = { ...q, dryRun: false, confirmationToken: preview.confirmationToken! } as const;
+    for (const allowShared of [true, false]) {
+      const result = await engine.killTree({ ...execute, allowShared });
+      expect(result.blocked[0]?.code).toBe("confirmation-required");
+    }
+    rows[2]!.commandLine = "node mcp-server";
+    await engine.snapshot();
+    expect((await engine.killTree(q)).blocked[0]?.code).toBe("protected");
+    expect((await engine.killTree({ ...q, allowShared: true })).confirmationToken).toBeTruthy();
+  } finally { await engine.dispose(); }
+});
+
 test("only the last corroborating observer closes a tab; archive and delete override stale tabs", async () => {
   const engine = new ProcScopeEngine({
     gpu: null, localOpenCode: true, hostRootPids: [100],

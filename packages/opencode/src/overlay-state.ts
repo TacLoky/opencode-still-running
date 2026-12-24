@@ -4,8 +4,9 @@ import type {
   KillTreeResult,
   ProcScopeSnapshot,
 } from "@procscope/protocol";
-import { aggregateMetrics, matchesPlan, type ProcessIdentity } from "@procscope/protocol";
+import { aggregateMetrics, matchesPlan, isCoreProtected, isSharedService, type ProcessIdentity } from "@procscope/protocol";
 import { reasons } from "./presentation.js";
+import type { SortMode } from "./gui-state.js";
 export const clean = (s: string) => s.replace(/[\x00-\x1f\x7f-\x9f]/g, " ");
 export const truncate = (s: string, n = 24) =>
   clean(s).length > n ? clean(s).slice(0, n - 1) + "…" : clean(s);
@@ -28,6 +29,41 @@ export function trees(snapshot: ProcScopeSnapshot) {
 }
 export const closed = (n: Node) => !!n.attribution.sessionId && n.attribution.sessionClosedAt != null &&
   ["tab-closed", "session.archived", "session.deleted"].includes(n.attribution.sessionClosedReason ?? "");
+export const leftover = (n: Node) => closed(n) || (!!n.attribution.sessionId && n.orphan === "confirmed");
+export function category(n: Node) {
+  if (n.sample.pid <= 4 || isCoreProtected(n.sample.name)) return "protected";
+  if (isSharedService(n.sample.name, n.sample.commandLine)) return "shared";
+  return leftover(n) ? "leftover" : n.attribution.sessionId ? "running" : "unlinked";
+}
+export function risk(n: Node) {
+  if (n.attribution.sessionId) return "none";
+  const queue = [n];
+  for (const item of queue) {
+    if (category(item) === "shared") return "shared";
+    queue.push(...item.children);
+  }
+  return "unlinked";
+}
+export function status(n: Node, en = false) {
+  switch (category(n)) {
+    case "protected": return en ? "Protected" : "受保护";
+    case "shared": return en ? "Shared" : "共享服务";
+    case "unlinked": return en ? "Unlinked" : "未关联";
+    case "running": return en ? "Running" : "运行中";
+    case "leftover": return closed(n) ? (en ? "Closed session" : "已关闭残留") : (en ? "Orphaned job" : "任务残留");
+  }
+}
+export function caution(n: Node, en = false) {
+  switch (risk(n)) {
+    case "shared": return en ? "⚠ Shared MCP or language service. Stopping it can disrupt other tools or sessions." :
+      "⚠ 此进程属于MCP或语言服务等共享基础设施，关闭可能影响正在使用的工具或其他对话。";
+    case "unlinked": return en ? "⚠ Unlinked process. Check the PID and name before manually stopping it." :
+      "⚠ 此进程未关联具体对话，请核对PID和进程名确认不再需要后再手动终止。";
+    case "none": return closed(n) ? reason(n.attribution.sessionClosedReason, en) : leftover(n) ?
+      (en ? "Still running after tool or shell ended" : "工具或Shell结束后仍在运行") :
+      (en ? "The session may still be active." : "对话可能仍在进行中。");
+  }
+}
 export function reason(value: string | null, en = false) {
   if (en) return value === "tab-closed" ? "Tab closed" : value === "session.archived" ? "Archived" :
     value === "session.deleted" ? "Deleted" : clean(value ?? "");
@@ -52,9 +88,9 @@ export function elapsed(ms: number) {
       : Math.floor(sec / 3600) + "h" + Math.floor((sec % 3600) / 60) + "m";
 }
 const mb = (n: number | null) => (n === null ? "—" : Math.round(n / 1048576) + "MiB");
-export function resources(root: Node, en = false) {
+export function resources(root: Node, en = false, subtree = true) {
   const nodes = [root];
-  for (const n of nodes) nodes.push(...n.children);
+  if (subtree) for (const n of nodes) nodes.push(...n.children);
   const samples = nodes.map((n) => n.sample),
     m = aggregateMetrics(samples);
   const ports = samples.flatMap((p) => p.ports?.map((x) => x.port) ?? []);
@@ -62,11 +98,12 @@ export function resources(root: Node, en = false) {
   const rss = samples.every(p => p.rssAvailable === false) ? "—" : mb(m.rssBytes);
   return `PID ${root.sample.pid}${nodes.length > 1 ? " +" + (nodes.length - 1) : ""} ${truncate(root.sample.name)} · CPU ${cpu} · RAM ${rss} · VRAM ${mb(m.gpuMemoryBytes)} · ${en ? "Ports " : "端口"}${ports.join(",") || "—"}`;
 }
-export const title = (n: Node) => clean(n.attribution.sessionTitle || n.attribution.sessionId || "未命名");
-export function row(n: Node, now: number, en = false) {
+export const title = (n: Node) => clean(n.attribution.sessionTitle ?? "").trim() || clean(n.attribution.sessionId || "未命名");
+export function row(n: Node, now: number, en = false, sort: SortMode = "tree") {
   const a = n.attribution;
-  const status = closed(n) ? (en ? "⚠ Leftover" : "⚠ 已关闭残留") : en ? "● Running" : "● 运行中";
-  return `${status} · ${a.sessionId ? truncate(title(n), 30) : en ? "Unlinked" : "未关联"} ${reason(a.sessionClosedReason, en)} ${a.sessionClosedAt === null ? "" : elapsed(now - a.sessionClosedAt)}\n${resources(n, en)}`;
+  // status() distinguishes shared services from unlinked processes even without a session.
+  const owner = a.sessionId ? truncate(title(n), 30) : clean(n.sample.name);
+  return `${leftover(n) ? "⚠" : "●"} ${status(n, en)} · ${owner} ${reason(a.sessionClosedReason, en)} ${a.sessionClosedAt === null ? "" : elapsed(now - a.sessionClosedAt)}\n${resources(n, en, sort === "tree")}`;
 }
 export function detail(root: Node, en = false) {
   const lines: string[] = [];
@@ -82,14 +119,26 @@ export function detail(root: Node, en = false) {
   }
   return lines.join("\n");
 }
+export function compareUsage(a: Node, b: Node, sort: Exclude<SortMode, "tree">) {
+  const cpu = (n: Node) => n.sample.cpuAvailable === false ? -1 : n.sample.cpuPercent;
+  const rss = (n: Node) => n.sample.rssAvailable === false ? -1 : n.sample.rssBytes;
+  const c = cpu(b) - cpu(a), r = rss(b) - rss(a);
+  return (sort === "cpu" ? c || r : r || c) || a.sample.pid - b.sample.pid;
+}
+export function ordered(view: View, roots: Node[]) {
+  const list = view.all ? roots : roots.filter(leftover);
+  const { sort } = view;
+  return sort === "tree" ? list : [...list].sort((a, b) => compareUsage(a, b, sort));
+}
 export type View = {
+  sort: SortMode;
   all: boolean;
   index: number;
   selected?: string;
   message: string;
   pending?: { request: Extract<KillTreeRequest, { dryRun: false }>; pids: number[]; identities: ProcessIdentity[]; session: string };
 };
-export const initial = (): View => ({ all: false, index: 0, message: "" });
+export const initial = (): View => ({ all: false, sort: "tree", index: 0, message: "" });
 export function select(view: View, list: Node[], index?: number): View {
   const previous = list.findIndex((n) => identity(n) === view.selected);
   const i = Math.max(0, Math.min(list.length - 1, index ?? (previous < 0 ? view.index : previous)));
@@ -106,7 +155,7 @@ export function key(
   roots: Node[],
   input: string,
 ): { view: View; request?: KillTreeRequest; action?: "close" | "refresh" } {
-  const list = view.all ? roots : roots.filter(closed);
+  const list = ordered(view, roots);
   const v = select(view, list);
   if (view.pending && !v.pending) return { view: v };
   if (v.pending) {
@@ -120,18 +169,24 @@ export function key(
   }
   if (input === "escape" || input === "q") return { view: v, action: "close" };
   if (input === "r") return { view: v, action: "refresh" };
+  if (input === "s") {
+    const next: View = { ...initial(), all: v.all, sort: v.sort === "tree" ? "cpu" : v.sort === "cpu" ? "rss" : "tree" };
+    return { view: select(next, ordered(next, roots), 0) };
+  }
   if (["1", "2", "tab"].includes(input)) {
     const all = input === "tab" ? !v.all : input === "2";
-    return { view: select({ ...initial(), all }, all ? roots : roots.filter(closed), 0) };
+    const next = { ...initial(), all, sort: v.sort };
+    return { view: select(next, ordered(next, roots), 0) };
   }
   const n = list[v.index];
-  if (n?.attribution.sessionId && ["x", "enter", "f"].includes(input))
+  if (n && category(n) !== "protected" && ["x", "enter", "f"].includes(input))
     return {
       view: { ...v, message: "" },
       request: {
         pid: n.sample.pid,
         startedAt: n.sample.startedAt,
-        sessionId: n.attribution.sessionId!,
+        sessionId: n.attribution.sessionId,
+        ...(!n.attribution.sessionId && { allowUnlinked: true, allowShared: risk(n) === "shared" }),
         dryRun: true,
         force: input === "f",
       },
@@ -156,7 +211,9 @@ export function result(view: View, request: KillTreeRequest, r: KillTreeResult, 
   else
     v.pending = {
       request: { ...request, dryRun: false, confirmationToken: r.confirmationToken },
-      session,
+      session: request.sessionId ? session : request.allowShared ?
+        (en ? "Shared service (high-risk manual stop)" : "共享服务（高风险手动终止）") :
+        (en ? "Unlinked (high-risk manual stop)" : "未关联对话（高风险手动终止）"),
       pids: [...r.candidates],
       identities: r.identities.map(p => ({ ...p })),
     };

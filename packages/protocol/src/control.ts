@@ -16,7 +16,9 @@ export type KillTreeRequest = {
   force?: boolean;
   pid: number;
   startedAt: number;
-  sessionId: string;
+  sessionId: string | null;
+  allowUnlinked?: boolean;
+  allowShared?: boolean;
 } & ({ dryRun: true } | { dryRun: false; confirmationToken: string });
 export type ProcessIdentity = { pid: number; startedAt: number; parentPid: number | null };
 export interface KillTreeResult {
@@ -81,14 +83,19 @@ export interface SyncTabsRequest {
 export const isOpenCodeHost = (name: string) =>
   /^(?:opencode(?:-desktop|-cli|-pty)?|conhost|OpenConsole)(?:\.exe)?$/i.test(name);
 
-export function sharedInfrastructure(name: string, command?: string | null) {
+export function isCoreProtected(name: string) {
+  return isOpenCodeHost(name) ||
+    /^(?:system|registry|csrss|wininit|services|lsass|systemd|launchd|nvidia-smi)(?:\.exe)?$/i.test(name);
+}
+export function isSharedService(name: string, command?: string | null) {
   return (
-    isOpenCodeHost(name) ||
-    /^(?:system|registry|csrss|wininit|services|lsass|systemd|launchd|nvidia-smi)(?:\.exe)?$/i.test(name) ||
     /(?:^|[\\/\s"._-])(?:mcp(?:server)?|language[-_]?server|lsp|tsserver|rust-analyzer|pyright|gopls|clangd)(?:[\\/\s"._-]|$)/i.test(
       `${name} ${command ?? ""}`,
     )
   );
+}
+export function sharedInfrastructure(name: string, command?: string | null) {
+  return isCoreProtected(name) || isSharedService(name, command);
 }
 export interface SyncTabsResponse {
   closedSessionCount: number;

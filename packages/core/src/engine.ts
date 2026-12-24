@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { aggregateMetrics, matchesPlan, type SnapshotFilter, type AttributedProcessNode } from "@procscope/protocol";
+import { aggregateMetrics, matchesPlan, sharedInfrastructure, type SnapshotFilter, type AttributedProcessNode } from "@procscope/protocol";
 import {
   createPlatformCollector,
   identity,
@@ -7,6 +7,7 @@ import {
   SafeProcessTerminator,
   type HostRoot,
   type OsCollector,
+  type RawProcessRecord,
   type GpuProvider,
 } from "@procscope/collector";
 import type {
@@ -27,7 +28,17 @@ import { OrphanDetector, type OrphanOptions } from "./orphan.js";
 import { LogTailBuffer } from "./logs.js";
 import { type HistoryQuery, RingTimeSeriesStore } from "./timeseries.js";
 
+export interface ExternalProcessOwner {
+  pid: number;
+  startedAt?: number;
+  sessionId: string;
+  sessionTitle?: string | null;
+  toolName?: string | null;
+  harness?: "opencode";
+}
+export type ExternalProcessOwnerProvider = () => Iterable<ExternalProcessOwner>;
 export interface EngineOptions {
+  externalOwners?: ExternalProcessOwnerProvider;
   localOpenCode?: boolean;
   hostRoots?: readonly HostRoot[];
   autoDiscoverAgents?: boolean;
@@ -41,8 +52,9 @@ export interface EngineOptions {
   tokenTtlMs?: number;
   onError?: (error: unknown) => void;
 }
-type Target = Pick<KillTreeRequest, "pid" | "startedAt" | "sessionId" | "force">;
-const scope = (r: Target) => JSON.stringify([r.pid, r.startedAt, r.sessionId, r.force ?? false]);
+type Target = Pick<KillTreeRequest, "pid" | "startedAt" | "sessionId" | "force" | "allowShared" | "allowUnlinked">;
+const scope = (r: Target) => JSON.stringify([r.pid, r.startedAt, r.sessionId, r.force ?? false,
+  r.allowUnlinked ?? false, r.allowShared ?? false]);
 export function filterSnapshot(snapshot: ProcScopeSnapshot, filter: SnapshotFilter): ProcScopeSnapshot {
   const roots: AttributedProcessNode[] = [];
   const stack = snapshot.roots.map((node) => ({ node, dest: roots })).reverse();
@@ -73,7 +85,7 @@ export function filterSnapshot(snapshot: ProcScopeSnapshot, filter: SnapshotFilt
 }
 
 export class ProcScopeEngine {
-  private latest?: { value: ProcScopeSnapshot; at: number };
+  private latest?: { value: ProcScopeSnapshot; at: number; titlesChanged?: boolean };
   // Native shell events may supply an exact OS identity outside the host tree.
   // Probe once; collectors track surviving identities after the first sample.
   private probes = new Set<number>();
@@ -81,8 +93,28 @@ export class ProcScopeEngine {
   private discovered: HostRoot[] = [];
   private protectedRoots: number[] = [];
   private sampleRoots: number[];
+  getCachedSnapshot(filter?: SnapshotFilter): ProcScopeSnapshot | null {
+    const value = this.latest?.value;
+    return value && filter ? filterSnapshot(value, filter) : value ?? null;
+  }
   async getLatestSnapshot(filter?: SnapshotFilter) {
     if (this.disposed) throw new Error("engine disposed");
+    // Coalesce inventory/rename bursts and refresh labels without sampling the OS
+    // or mutating snapshots already handed to callers.
+    if (this.latest?.titlesChanged) {
+      const copy = filterSnapshot(this.latest.value, {});
+      let changed = false;
+      for (const node of flatten(copy.roots)) {
+        const { sessionId, harness, sessionTitle } = node.attribution;
+        const title = sessionId && harness && this.attribution.session(sessionId, harness)?.title;
+        if (title && title !== sessionTitle) {
+          node.attribution = { ...node.attribution, sessionTitle: title };
+          changed = true;
+        }
+      }
+      if (changed) this.latest.value = copy;
+      this.latest.titlesChanged = false;
+    }
     const value =
       this.latest && Date.now() - this.latest.at < (this.options.activeIntervalMs ?? 1500)
         ? this.latest.value
@@ -144,6 +176,10 @@ export class ProcScopeEngine {
     if (event.pid <= 4 || this.shellHints.size >= 256) return;
     this.shellHints.set(event.pid, event);
     this.probes.add(event.pid);
+    // Sample while the shell is still alive: the idle tick may come after
+    // it has exited and its children have already detached.
+    if (this.options.localOpenCode && !this.killing)
+      void this.snapshot().catch(error => this.options.onError?.(error));
   }
   // Each renderer can attest only to its own tabs. A missing renderer or
   // failed inventory never contributes a close vote.
@@ -214,6 +250,9 @@ export class ProcScopeEngine {
     }
     return { closedSessionCount: this.attribution.closedCount(), confirmedOrphanCount };
   }
+  hasSessionTitle(sessionId: string, harness: string) {
+    return !!this.attribution.session(sessionId, harness)?.title?.trim();
+  }
   ingest(e: HarnessEvent) {
     if (e.type === "tool.end") {
       for (const [pid, hint] of this.shellHints) {
@@ -221,7 +260,9 @@ export class ProcScopeEngine {
           this.shellHints.delete(pid);
       }
     }
-    if (e.type.startsWith("session.") && this.latest) this.latest.at = 0;
+    if ((e.type === "session.end" || e.type === "session.reopened") && this.latest) this.latest.at = 0;
+    if ((e.type === "session.start" || e.type === "session.update") && e.title && this.latest)
+      this.latest.titlesChanged = true;
     if (e.type === "shell.spawn" && e.pid > 4 && e.pid <= 0x7fffffff && this.probes.size < 256)
       this.probes.add(e.pid);
     this.attribution.ingest(e);
@@ -253,6 +294,32 @@ export class ProcScopeEngine {
       delete this.pending;
     }));
   }
+  private readOwners(rows: readonly RawProcessRecord[]) {
+    const owners = new Map<string, Pick<AttributionInfo, "sessionId" | "toolName">>();
+    if (!this.options.externalOwners) return owners;
+    const sampled = new Map(rows.map(row => [row.pid, row]));
+    let count = 0;
+    try {
+      for (const entry of this.options.externalOwners()) {
+        if (++count > 512) break;
+        try {
+          const { pid, startedAt, sessionId, sessionTitle, toolName, harness } = entry;
+          if (!Number.isSafeInteger(pid) || pid <= 4 || typeof sessionId !== "string" ||
+              !sessionId.trim() || sessionId.length > 256 || (harness !== undefined && harness !== "opencode")) continue;
+          const row = sampled.get(pid);
+          if (!row || this.protectedRoots.includes(pid) || sharedInfrastructure(row.name, row.commandLine) ||
+              (startedAt !== undefined && (!Number.isFinite(startedAt) || Math.abs(row.startedAt - startedAt) > 10000))) continue;
+          const key = identity(row);
+          if (owners.has(key)) continue;
+          if (typeof sessionTitle === "string" && sessionTitle.trim() && !this.hasSessionTitle(sessionId, "opencode"))
+            this.ingest({ version: 1, harness: "opencode", timestamp: Date.now(), sessionId,
+              type: "session.update", title: sessionTitle.trim().slice(0, 256) });
+          owners.set(key, { sessionId, toolName: typeof toolName === "string" ? toolName.trim().slice(0, 128) || null : null });
+        } catch { /* Ignore malformed or throwing records. */ }
+      }
+    } catch { /* Providers are optional, never a dependency of sampling. */ }
+    return owners;
+  }
   private async collect() {
     const gpu = await this.gpu?.sample().catch((e) => {
       this.options.onError?.(e);
@@ -265,7 +332,7 @@ export class ProcScopeEngine {
     const roots = this.options.localOpenCode
       ? this.fixed.map((r) => (typeof r === "number" ? r : r.pid))
       : this.protectedRoots;
-    if (this.options.localOpenCode) this.probes.clear();
+    // Probes expand sampling only. They are never host boundaries or protected roots.
     this.sampleRoots.splice(0, this.sampleRoots.length, ...roots, ...this.probes);
     this.probes.clear();
     const rows = await this.collector.sample();
@@ -274,11 +341,11 @@ export class ProcScopeEngine {
     }
     for (const [pid, hint] of this.shellHints) {
       const row = rows.find((p) => p.pid === pid);
-      if (row && Math.abs(row.startedAt - hint.startedAt) <= 3000) {
+      if (Date.now() - hint.timestamp > 10000) this.shellHints.delete(pid);
+      else if (row && Math.abs(row.startedAt - hint.startedAt) <= 5000) {
         this.ingest({ ...hint, startedAt: row.startedAt });
         this.shellHints.delete(pid);
-      } else if (Date.now() - hint.timestamp > 5000) this.shellHints.delete(pid);
-      else this.probes.add(pid);
+      } else this.probes.add(pid);
     }
     // The GPU provider caches by PID. Never give a replacement process the
     // old process's cached measurement or turn a missing observation into 0.
@@ -286,7 +353,7 @@ export class ProcScopeEngine {
     const samples = gpu ? rows.map((p) => ({
       ...p, gpu: p.startedAt <= gpuAt ? gpu.get(p.pid) ?? null : null,
     })) : rows;
-    const snapshot = this.orphan.update(this.attribution.attribute(samples));
+    const snapshot = this.orphan.update(this.attribution.attribute(samples, Date.now(), this.readOwners(rows)));
     this.owners = new Map(flatten(snapshot.roots).map((n) => [identity(n.sample), { ...n.attribution }]));
     this.series.append(snapshot);
     this.latest = { value: snapshot, at: Date.now() };
@@ -313,7 +380,8 @@ export class ProcScopeEngine {
         const root = flatten(frame?.roots ?? []).find(n => n.sample.pid === req.pid);
         return !!root && matchesPlan(root, plan) && flatten([root]).every(({ attribution: a }) =>
           a.sessionId === req.sessionId && a.harness === root.attribution.harness &&
-          a.confidence >= 0.95 && ["pid-lineage", "inherited-detached", "env-token"].includes(a.method));
+          (req.sessionId === null ? req.allowUnlinked === true && a.harness === "opencode" :
+            a.confidence >= 0.95 && ["pid-lineage", "inherited-detached", "env-token"].includes(a.method)));
       };
       const identities = token?.preview;
       const source = this.latest?.value;

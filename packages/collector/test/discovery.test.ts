@@ -1,6 +1,19 @@
 import { test, expect } from "bun:test";
 import { parseAgentRoots, parseAgentPs, WindowsCollector } from "../src/index.js";
 
+test.skipIf(process.platform !== "win32")("stuck worker stdout cannot wedge the sample queue", async () => {
+  const collector = new WindowsCollector({}, 50);
+  const w = collector["worker"];
+  w.lines.next = () => new Promise(() => {});
+  try {
+    await expect(collector.sample()).rejects.toThrow("timed out");
+    expect(collector["pending"]).toBeUndefined();
+    expect(w.child.exitCode !== null || w.child.killed || w.child.signalCode !== null).toBe(true);
+  } finally {
+    await collector.dispose();
+  }
+}, 5000);
+
 test("fixture discovery matches executable basenames, not arguments, self or workers", () => {
   expect(
     parseAgentPs(

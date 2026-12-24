@@ -36,11 +36,13 @@ export const reactiveText: TextRenderer = (read, cleanup) =>
   });
 import { RPC_DEFINITION, type ProcScopeSnapshot, type AttributedProcessNode as Node } from "./rpc.js";
 import {
-  closed,
+  leftover,
+  caution,
   trees,
   select,
   identity,
   initial,
+  ordered,
   key,
   result,
   row,
@@ -175,7 +177,7 @@ export function setup(context: Plugin.Context) {
       setOnline(true);
       updateOverlay?.();
       const current = new Set<string>();
-      const confirmed = next.filter((n) => closed(n) && n.orphan === "confirmed");
+      const confirmed = next.filter((n) => leftover(n) && n.orphan === "confirmed");
       const fresh = confirmed.filter((n) => {
         const id = identity(n) + ":" + n.attribution.sessionClosedAt;
         current.add(id);
@@ -183,8 +185,8 @@ export function setup(context: Plugin.Context) {
       });
       seen = current;
       if (fresh.length)
-        toast(t(`已关闭对话“${truncate(title(fresh[0]!))}”等新增${fresh.length}个残留进程，输入/orphans查看`,
-          `${fresh.length} new processes from closed sessions · /orphans`));
+        toast(t(`对话“${truncate(title(fresh[0]!))}”等新增${fresh.length}个残留进程，输入/orphans查看`,
+          `${fresh.length} new leftover processes · /orphans`));
     } catch {
       if (!options.signal.aborted) {
         candidate = "";
@@ -202,11 +204,11 @@ export function setup(context: Plugin.Context) {
   const release = context.ui.slot({
     append: "sidebar.content",
     render() {
-      const leftovers = () => roots().filter(closed);
+      const leftovers = () => roots().filter(leftover);
       const summary = () => {
         if (!expanded() || !online()) return "";
         const s = stats();
-        return t(`${s.total}个进程 · ${s.trees}棵树 · ${s.unknown}未关联`, `${s.total} processes · ${s.trees} trees · ${s.unknown} unlinked`) +
+        return t(`${s.total}个进程 · ${s.trees}棵树 · ${s.unlinked}未关联 · ${s.shared}共享服务`, `${s.total} processes · ${s.trees} trees · ${s.unlinked} unlinked · ${s.shared} shared`) +
           `\nCPU ${s.cpu} · RSS ${s.rss}\n/stillrunning`;
       };
       // Sidebar mounts are layout events. Polling and tab changes already
@@ -249,7 +251,7 @@ export function setup(context: Plugin.Context) {
     const local = new AbortController();
     const [view, setView] = createSignal({ ...initial(), all }),
       [logs, setLogs] = createSignal("");
-    const list = () => (view().all ? roots() : roots().filter(closed));
+    const list = () => ordered(view(), roots());
     const selected = () => list()[view().index];
     let busy = false,
       revision = 0,
@@ -390,6 +392,7 @@ export function setup(context: Plugin.Context) {
             "escape",
             "q",
             "r",
+            "s",
             "l",
           ].map((bind) => ({
             bind,
@@ -408,7 +411,7 @@ export function setup(context: Plugin.Context) {
             {line(() => "Still Running? · " + t("后台进程监控", "Background processes") + " [L：中文/English]", () => colors().base, () => void input("l"))}
             <box flexDirection="row" gap={2}>
               {line(
-                () => `[1] ${t("已关闭残留", "Leftovers")} (${roots().filter(closed).length})`,
+                () => `[1] ${t("残留孤儿", "Leftovers")} (${roots().filter(leftover).length})`,
                 () => (view().all ? colors().muted : colors().warning),
                 () => void input("1"),
               )}
@@ -416,6 +419,12 @@ export function setup(context: Plugin.Context) {
                 () => `[2] ${t("全部后台进程", "All processes")} (${roots().length})`,
                 () => (view().all ? colors().info : colors().muted),
                 () => void input("2"),
+              )}
+              {line(
+                () => "[s] " + (view().sort === "tree" ? t("树形", "Tree") :
+                  view().sort === "cpu" ? t("最高CPU", "Top CPU") : t("最高内存", "Top RSS")),
+                () => colors().info,
+                () => void input("s"),
               )}
             </box>
             {line(
@@ -435,7 +444,7 @@ export function setup(context: Plugin.Context) {
                 return line(
                   () => {
                     const n = list()[index()];
-                    return n ? (active() ? "› " : "  ") + row(n, Date.now(), en()) : "";
+                    return n ? (active() ? "› " : "  ") + row(n, Date.now(), en(), view().sort) : "";
                   },
                   () => (active() ? colors().selected : colors().base),
                   () => {
@@ -451,7 +460,7 @@ export function setup(context: Plugin.Context) {
             </box>
             <scrollbox height={7}>
               {line(
-                () => (selected() ? [restriction(selected()!, en()), detail(selected()!, en())].filter(Boolean).join("\n") : ""),
+                () => (selected() ? [restriction(selected()!, en()) || caution(selected()!, en()), detail(selected()!, en())].filter(Boolean).join("\n") : ""),
                 () => colors().base,
               )}
               {line(
@@ -464,7 +473,7 @@ export function setup(context: Plugin.Context) {
                 () => {
                   const p = view().pending;
                   return p
-                    ? `${p.request.force ? t("立即强制结束，数据可能丢失", "Force stop now; risk of data loss") : t("宽限期后强制结束", "Force stop after grace period")} · ${p.session} (${clean(p.request.sessionId)})\nPID ${p.pids.join(", ")} · ${t("y/Enter确认 · n/Esc取消", "y/Enter confirm · n/Esc cancel")}`
+                    ? `${p.request.force ? t("立即强制结束，数据可能丢失", "Force stop now; risk of data loss") : t("宽限期后强制结束", "Force stop after grace period")} · ${p.session} ${p.request.sessionId ? clean(p.request.sessionId) : ""}\n${caution(selected()!, en())}\nPID ${p.pids.join(", ")} · ${t("y/Enter确认 · n/Esc取消", "y/Enter confirm · n/Esc cancel")}`
                     : view().message;
                 },
                 () => (view().pending ? colors().error : colors().warning),
@@ -498,7 +507,7 @@ export function setup(context: Plugin.Context) {
       },
       {
         id: "procscope.orphans",
-        title: t("Still Running? · 已关闭残留", "Still Running? · Leftovers"),
+        title: t("Still Running? · 残留孤儿", "Still Running? · Leftovers"),
         slash: { name: "orphans" },
         palette: true,
         run: () => openOverlay(false),

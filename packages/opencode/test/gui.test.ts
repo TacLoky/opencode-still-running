@@ -1,7 +1,8 @@
 import { expect, test } from "bun:test";
 import type { AttributedProcessNode as Node } from "@procscope/protocol";
-import { confirm, preview, removed, response, reviewed, summary, tabState } from "../src/gui-state.js";
-import { initial } from "../src/overlay-state.js";
+import { confirm, entries, preview, removed, response, restriction, reviewed, summary, tabState } from "../src/gui-state.js";
+import { category, initial, risk, status, key, ordered, identity } from "../src/overlay-state.js";
+import { serviceName, origin } from "../src/gui-state.js";
 import { english, plots } from "../src/presentation.js";
 
 test("time bins retain real gaps and zero observations in both languages", () => {
@@ -53,17 +54,90 @@ function worker(pid: number, sessionId: string, closed = false): Node {
   };
 }
 
+test("flat resource rankings ignore folds, put missing metrics last and cycle in the TUI", () => {
+  const nodes = [20,21,22,23,24,25].map(pid => worker(pid, "s"));
+  const root = nodes[0]!;
+  root.children = nodes.slice(1).reverse();
+  for (const [i, n] of nodes.entries()) {
+    n.sample.cpuPercent = [0,30,30,30,0,0][i]!;
+    n.sample.rssBytes = [0,10,20,20,100,0][i]!;
+  }
+  nodes[4]!.sample.cpuAvailable = false;
+  nodes[5]!.sample.rssAvailable = false;
+  const folded = new Set([identity(root)]);
+  expect(entries([root], "all", folded)).toHaveLength(1);
+  let view = { ...initial(), all: true };
+  for (const [sort, expected] of [["cpu",[22,23,21,20,25,24]],["rss",[24,22,23,21,20,25]],["tree",[20,25,24,23,22,21]]] as const) {
+    view = key(view, [root, ...root.children], "s").view;
+    expect(view.sort).toBe(sort);
+    expect(ordered(view, [root, ...root.children]).map(n => n.sample.pid)).toEqual([...expected]);
+    if (sort === "tree") continue;
+    const list = entries([root], "all", folded, sort);
+    expect(list.map(r => r.node.sample.pid)).toEqual([...expected]);
+    expect(list.every(r => r.depth === 0)).toBe(true);
+  }
+});
+
+test("shared service labels never expose paths, arguments, user names or arbitrary tokens", () => {
+  const n = worker(30, "s");
+  n.attribution.sessionId = null;
+  for (const [cmd, name] of [
+    ["node /mcp/context-mode/server.mjs", "context-mode"],
+    ["node /mcp/premiere-pro-mcp/dist/index.js", "premiere-pro-mcp"],
+    ["node /mcp/rea-agents/scripts/rea.mjs", "rea"],
+    ["node /editor/tsserver.js", "tsserver"],
+  ] as const) {
+    n.sample.commandLine = cmd;
+    expect(serviceName(n)).toBe(name);
+    expect(origin(n)).toBe("共享服务 · " + name);
+    expect(origin(n, true)).toBe("Shared · " + name);
+  }
+  n.sample.name = "pythonw.exe";
+  n.sample.commandLine = "pythonw /mcp/launch-silent.pyw";
+  const child = worker(31, "s");
+  child.sample.commandLine = "node /mcp/context-mode/bin/index.js";
+  n.children = [child];
+  expect(serviceName(n)).toBe("context-mode");
+  n.children = [];
+  n.sample.commandLine = "node /home/rea/mcp/private-package/index.js --token=tsserver https://example.invalid/rea?key=secret";
+  expect(serviceName(n)).toBeUndefined();
+  expect(origin(n)).toBe("共享服务（跨对话）");
+});
+
+test("post-tool and closed leftovers, shared descendants and core veto", () => {
+  const job = worker(21, "a"), closed = worker(22, "b", true), active = worker(23, "c");
+  const anon = worker(24, "d"), shared = worker(25, "e"), core = worker(4, "f");
+  anon.attribution.sessionId = shared.attribution.sessionId = null;
+  shared.sample.commandLine = "node language-server";
+  anon.children.push(shared);
+  job.orphan = "suspected";
+  expect(category(job)).toBe("running");
+  job.orphan = "confirmed";
+  const roots = [job, closed, active, anon, core];
+  expect(entries(roots).map(({ node }) => category(node))).toEqual([
+    "leftover", "leftover", "running", "unlinked", "shared", "protected",
+  ]);
+  expect(entries(roots, "closed").map(({ node }) => status(node))).toEqual(["任务残留", "已关闭残留"]);
+  expect(summary(roots)).toMatchObject({ total: 6, trees: 5, count: 2, shared: 1, unlinked: 1 });
+  expect(risk(anon)).toBe("shared");
+  expect(preview(anon, true)).toMatchObject({ sessionId: null, allowShared: true, allowUnlinked: true });
+  anon.children.push(active);
+  expect(restriction(anon)).toContain("已知对话");
+  anon.children.push(core);
+  expect(restriction(anon)).toContain("宿主受保护");
+});
+
 test("footer counts processes globally, not sessions or roots", () => {
-  const a = worker(1, "a"),
-    b = worker(2, "b", true);
-  a.children.push(worker(3, "a"));
-  b.children.push(worker(4, "b", true));
+  const a = worker(11, "a"),
+    b = worker(12, "b", true);
+  a.children.push(worker(13, "a"));
+  b.children.push(worker(14, "b", true));
   const roots = [a, b, worker(5, "c")];
   expect(summary(roots)).toMatchObject({
     total: 5,
     cpu: "6.3%",
     rss: "2.5MiB",
-    warning: "⚠ 已关闭对话残留2个进程",
+    warning: "⚠ 残留2个进程",
     trees: 3,
   });
   expect(summary([])).toMatchObject({ total: 0, cpu: "0.0%", rss: "0.0MiB", warning: "" });

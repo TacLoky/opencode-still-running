@@ -134,6 +134,7 @@ export class AttributionEngine {
     this.launches.push(launch);
     if (e.type === "shell.spawn") this.spawns.set(identity(e), launch);
   }
+  private external: ReadonlyMap<string, Pick<AttributionInfo, "sessionId" | "toolName">> = new Map();
   private match(p: RawProcessRecord, inherited?: AttributionInfo): AttributionInfo {
     const key = identity(p);
     const anonymous = { ...empty, harness: "opencode" as const };
@@ -144,15 +145,15 @@ export class AttributionEngine {
       this.launches.findLast(
         (l) => l.owner.runId === token.runId && (!token.harness || token.harness === l.owner.harness),
       );
-    // In Desktop the shell-preparation hook itself has no session identity.
-    // Only a session-bearing native spawn (or its descendants) grants control.
-    if (env && !this.localOpenCode) return { ...env.owner, method: "env-token", confidence: 1 };
+    if (env) return { ...env.owner, method: "env-token", confidence: 1 };
     const spawn = this.spawns.get(key);
     if (spawn) return { ...spawn.owner, method: "pid-lineage", confidence: 1 };
     const prior = this.previous.get(key);
     if (prior?.sessionId && prior.confidence >= 0.95) return prior;
     if (inherited?.sessionId)
       return { ...inherited, method: "pid-lineage", confidence: Math.min(0.95, inherited.confidence) };
+    const hint = this.external.get(key);
+    if (hint) return { ...anonymous, ...hint, method: "pid-lineage", confidence: 1 };
     // Command/time proximity is not ownership, especially for long-lived MCP workers.
     if (this.localOpenCode) return anonymous;
     const matches = this.launches.filter(
@@ -180,7 +181,8 @@ export class AttributionEngine {
       return prior?.sessionId ? prior : inherited?.harness ? { ...inherited, method: "pid-lineage" } : empty;
     return { ...best.owner, method: "window-heuristic", confidence: exact.length ? 0.8 : 0.45 };
   }
-  attribute(rows: readonly RawProcessRecord[], timestamp = Date.now()): ProcScopeSnapshot {
+  attribute(rows: readonly RawProcessRecord[], timestamp = Date.now(), external: typeof this.external = new Map()): ProcScopeSnapshot {
+    this.external = external;
     const byPid = new Map(rows.map((p) => [p.pid, p]));
     const children = new Map<number, RawProcessRecord[]>();
     for (const p of rows) {
@@ -250,7 +252,8 @@ export class AttributionEngine {
           : this.previous.get(identity(parent))?.sessionId)
       )
         continue;
-      attach(p, a.sessionId ? { ...a, method: "inherited-detached" } : this.match(p), roots);
+      const retain = a.sessionId && !(this.localOpenCode && sharedInfrastructure(p.name, p.commandLine));
+      attach(p, retain ? { ...a, method: "inherited-detached" } : this.match(p), roots);
     }
     this.previous = current;
     this.launches = this.launches.filter(

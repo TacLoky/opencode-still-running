@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test";
 import { identity, planKill, SafeProcessTerminator, type RawProcessRecord } from "../src/index.js";
-import type { AttributionInfo } from "@procscope/protocol";
+import { isCoreProtected, isSharedService, sharedInfrastructure, type AttributionInfo } from "@procscope/protocol";
 
 const row = (pid: number, parentPid: number, name = "worker"): RawProcessRecord => ({
   pid,
@@ -37,6 +37,30 @@ const rows = [
 ];
 const owners = new Map(rows.map((r) => [identity(r), owner]));
 const target = { sessionId: "s", pid: 900003, startedAt: 900003, dryRun: true } as const;
+test("explicit manual permissions never override core, ancestor or mixed-session guards", () => {
+  const manual = { ...target, sessionId: null, force: true };
+  const map = new Map<string, AttributionInfo>(rows.map(r => [identity(r), { ...owner, harness: "opencode", sessionId: null }]));
+  const allowed = { ...manual, allowUnlinked: true };
+  const both = { ...allowed, allowShared: true };
+  expect(planKill(manual, rows, map).blocked[0]?.code).toBe("weak-attribution");
+  expect(planKill(allowed, rows, map).candidates).toEqual([900005, 900004, 900003]);
+  for (const name of ["system", "lsass.exe", "OpenCode-cli.exe", "opencode-pty", "services.exe"]) {
+    expect(isCoreProtected(name)).toBe(true);
+    expect(isSharedService(name)).toBe(false);
+    expect(planKill(both, [...rows.slice(0,-1), row(900005,900004,name)], map).blocked[0]?.code).toBe("protected");
+  }
+  expect(planKill(both, rows, map, false, { hostPid: 900005 }).blocked[0]?.code).toBe("protected");
+  expect(planKill({ ...both, pid: 4 }, rows, map).blocked[0]?.code).toBe("protected");
+  for (const name of ["mcp-server", "pyright", "tsserver", "rust-analyzer"]) {
+    expect(sharedInfrastructure(name)).toBe(true);
+    expect(isCoreProtected(name)).toBe(false);
+    const shared = [...rows.slice(0,-1), row(900005,900004,name)];
+    expect(planKill(allowed, shared, map).blocked[0]?.code).toBe("protected");
+    expect(planKill(both, shared, map).blocked).toEqual([]);
+  }
+  map.set(identity(rows[4]!), owner);
+  expect(planKill(both, rows, map).blocked[0]?.code).toBe("wrong-session");
+});
 test("recheck exact leaf identity and added descendants immediately before signaling", async () => {
   for (const [changed, code] of [
     [[...rows.slice(0, -1), { ...rows[4]!, startedAt: 999999 }], "pid-reused"],
